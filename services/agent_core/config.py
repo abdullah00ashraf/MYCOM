@@ -26,6 +26,8 @@ class RuntimeSettings(BaseModel):
     video_sample_fps: int = Field(default=2, ge=1, le=5)
     video_burst_fps: int = Field(default=2, ge=1, le=5)
     video_idle_fps: int = Field(default=1, ge=1, le=5)
+    enable_live_asr_load: bool = False
+    enable_live_tts_load: bool = False
 
 
 class TransportSettings(BaseModel):
@@ -50,6 +52,7 @@ class MemorySettings(BaseModel):
     max_committed_turns: int = Field(default=200, ge=10)
     redis_url: str = "redis://redis:6379/0"
     checkpoint_ttl_sec: int = Field(default=3600, ge=60)
+    enable_remote_redis: bool = False
 
 
 class ReasoningSettings(BaseModel):
@@ -64,6 +67,7 @@ class ReasoningSettings(BaseModel):
     primary_model: str = "Qwen/Qwen2.5-14B-Instruct-AWQ"
     reconciler_url: str = "http://vllm-reconciler:8001/v1"
     reconciler_model: str = "Qwen/Qwen2.5-3B-Instruct"
+    use_remote_llm: bool = False
 
 
 class InterruptWeights(BaseModel):
@@ -96,6 +100,7 @@ class ArbitratorSettings(BaseModel):
 
     vad_model_path: str = "training/artifacts/silero_vad_v5.onnx"
     speech_threshold: float = 0.50
+    stop_threshold: float = 0.30
     min_silence_ms: float = 250.0
     window_size_samples: int = 320
     interrupt_score: InterruptWeights = Field(default_factory=InterruptWeights)
@@ -188,6 +193,14 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
     )
     if "VIDEO_SAMPLE_FPS" in os.environ:
         runtime_raw["video_sample_fps"] = int(os.environ["VIDEO_SAMPLE_FPS"])
+    runtime_raw["enable_live_asr_load"] = _parse_bool(
+        os.getenv("ENABLE_LIVE_ASR_LOAD"),
+        bool(runtime_raw.get("enable_live_asr_load", False)),
+    )
+    runtime_raw["enable_live_tts_load"] = _parse_bool(
+        os.getenv("ENABLE_LIVE_TTS_LOAD"),
+        bool(runtime_raw.get("enable_live_tts_load", False)),
+    )
 
     transport_raw["livekit_url"] = os.getenv("LIVEKIT_URL", transport_raw.get("livekit_url", "ws://localhost:7880"))
     transport_raw["livekit_api_key"] = os.getenv("LIVEKIT_API_KEY", transport_raw.get("livekit_api_key", "devkey"))
@@ -199,10 +212,18 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
         transport_raw["jitter_buffer_compensation_ms"] = float(os.environ["JITTER_BUFFER_COMPENSATION_MS"])
 
     memory_raw["redis_url"] = os.getenv("REDIS_URL", memory_raw.get("redis_url", "redis://redis:6379/0"))
+    memory_raw["enable_remote_redis"] = _parse_bool(
+        os.getenv("USE_REMOTE_REDIS"),
+        bool(memory_raw.get("enable_remote_redis", False)),
+    )
 
     reasoning_raw["speculative_prefetch_enabled"] = _parse_bool(
         os.getenv("SPECULATIVE_PREFETCH_ENABLED"),
         bool(reasoning_raw.get("speculative_prefetch_enabled", True)),
+    )
+    reasoning_raw["use_remote_llm"] = _parse_bool(
+        os.getenv("USE_REMOTE_LLM"),
+        bool(reasoning_raw.get("use_remote_llm", False)),
     )
     reasoning_raw["primary_url"] = os.getenv("VLLM_PRIMARY_URL", reasoning_raw["primary_url"])
     reasoning_raw["primary_model"] = os.getenv("VLLM_PRIMARY_MODEL", reasoning_raw["primary_model"])
@@ -223,6 +244,7 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
     arbitrator = ArbitratorSettings(
         vad_model_path=str(vad_cfg.get("model_path", "training/artifacts/silero_vad_v5.onnx")),
         speech_threshold=float(vad_cfg.get("speech_threshold", 0.50)),
+        stop_threshold=float(vad_cfg.get("stop_threshold", 0.30)),
         min_silence_ms=float(vad_cfg.get("min_silence_ms", 250.0)),
         window_size_samples=int(vad_cfg.get("window_size_samples", 320)),
         interrupt_score=InterruptWeights(**int_cfg),

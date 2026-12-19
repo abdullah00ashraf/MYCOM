@@ -137,7 +137,7 @@ class StreamingLLMClient:
         elif action == "get_memory_stats" and target:
             lead = f"Memory utilization on {target} is at 64 percent with 11.4 gigabytes free."
         elif action == "deploy" and target:
-            lead = f"Initiating deployment directly to {target} with rolling health checks active."
+            lead = f"Explicit confirmation is required before deploying to {target}. Please approve to proceed."
         elif action == "book_flight" and target:
             when = entities.get("time_constraint", "your requested window")
             lead = f"Searching nonstop flights to {target} for {when} now."

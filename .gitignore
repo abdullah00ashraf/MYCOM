@@ -8,6 +8,7 @@ __pycache__/
 htmlcov/
 .venv/
 venv/
+.cache/
 
 # Environment & Secrets
 .env
@@ -24,6 +25,9 @@ venv/
 *.parquet
 *.db
 *.sqlite
+*.tflite
+*.tsbuildinfo
+web_client/tsconfig.tsbuildinfo
 training/artifacts/
 datasets/
 

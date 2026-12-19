@@ -66,6 +66,8 @@ class AudioRingBuffer:
         self._turn_flushed_bytes = 0
         self._turn_start_ns: int | None = None
         self._last_flush_duration_ms = 0.0
+        self._overflow_events = 0
+        self._last_overflow_bytes = 0
 
     @property
     def epoch(self) -> int:
@@ -76,6 +78,21 @@ class AudioRingBuffer:
     def available_bytes(self) -> int:
         with self._lock:
             return self._available_bytes
+
+    @property
+    def free_bytes(self) -> int:
+        with self._lock:
+            return self.capacity_bytes - self._available_bytes
+
+    @property
+    def overflow_events(self) -> int:
+        with self._lock:
+            return self._overflow_events
+
+    @property
+    def last_overflow_bytes(self) -> int:
+        with self._lock:
+            return self._last_overflow_bytes
 
     @property
     def available_ms(self) -> float:
@@ -130,6 +147,9 @@ class AudioRingBuffer:
                 return 0
 
             free_bytes = self.capacity_bytes - self._available_bytes
+            if len(pcm_bytes) > free_bytes:
+                self._overflow_events += 1
+                self._last_overflow_bytes = len(pcm_bytes) - free_bytes
             to_write = min(len(pcm_bytes), free_bytes)
             if to_write <= 0:
                 return 0

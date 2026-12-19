@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
 from services.agent_core.arbitrator.decision_fusion import DecisionFusion
 from services.agent_core.arbitrator.prosody_analyzer import ProsodyFeatures
@@ -233,3 +234,153 @@ def test_prosody_analyzer_and_exported_onnx_blend() -> None:
         )
         assert dec is not None
         assert dec.classification == TurnClassification.HARD_BARGE_IN
+
+
+def test_word_boundary_lexicon_and_soft_correction() -> None:
+    fusion = DecisionFusion()
+    vad = VADFrameResult(vad_prob=0.80, is_speech=True, speech_duration_ms=180.0, silence_duration_ms=0.0, backend="test")
+    pros = ProsodyFeatures(
+        rms_energy=0.05,
+        noise_floor_rms=0.03,
+        rel_energy=1.5,
+        pitch_hz=165.0,
+        pitch_slope_hz_per_sec=0.0,
+        falling_pitch_prob=0.0,
+        energy_decay_ratio=0.1,
+        contour=PitchContour.FLAT_AFFIRMATIVE,
+    )
+    # "awaiting response" must NOT match "wait" as HARD_BARGE_IN
+    dec_awaiting = fusion.evaluate(
+        agent_state=AgentSpeechState.SPEAKING,
+        vad=vad,
+        prosody=pros,
+        transcript="awaiting response",
+    )
+    assert dec_awaiting is None or dec_awaiting.classification != TurnClassification.HARD_BARGE_IN
+
+    # "looking at logs" must NOT match "ok" as BACKCHANNEL (even with non-flat contour)
+    assert fusion._stop_pattern is not None and fusion._stop_pattern.search("awaiting response") is None
+    assert fusion._backchannel_pattern is not None and fusion._backchannel_pattern.search("looking at logs") is None
+    dec_looking = fusion.evaluate(
+        agent_state=AgentSpeechState.SPEAKING,
+        vad=vad,
+        prosody=ProsodyFeatures(
+            rms_energy=0.05,
+            noise_floor_rms=0.03,
+            rel_energy=1.5,
+            pitch_hz=195.0,
+            pitch_slope_hz_per_sec=45.0,
+            falling_pitch_prob=0.0,
+            energy_decay_ratio=0.0,
+            contour=PitchContour.RISING_INTERROGATIVE,
+        ),
+        transcript="looking at logs",
+    )
+    assert dec_looking is None or dec_looking.classification != TurnClassification.BACKCHANNEL
+
+    # Soft self-repair triggers SOFT_CORRECTION without hard flush
+    dec_soft = fusion.evaluate(
+        agent_state=AgentSpeechState.SPEAKING,
+        vad=vad,
+        prosody=pros,
+        transcript="sorry i meant node beta",
+    )
+    assert dec_soft is not None
+    assert dec_soft.classification == TurnClassification.SOFT_CORRECTION
+    assert dec_soft.action_directive == ActionDirective.RECONCILE_SOFT_CORRECTION
+
+
+def test_eou_onnx_inference_visual_flicker_and_vad_plc(tmp_path) -> None:
+    import numpy as np
+    from services.agent_core.arbitrator.eou_classifier import EOUClassifier
+    from services.agent_core.arbitrator.vad_engine import VADEngine
+    from training.export_onnx import _field_bytes, _field_str, _field_varint, _onnx_attr_int, _onnx_node, _onnx_tensor_proto, _onnx_value_info
+
+    # 1. Build tiny valid ONNX linear classifier [1,8] -> [1,1] to verify EOUClassifier._session runs
+    w = np.array([[2.0, -2.0, -2.0, 0.5, 0.5, 0.5, -1.0, 0.2]], dtype=np.float32)
+    b = np.array([0.0], dtype=np.float32)
+    graph = (
+        _field_bytes(1, _onnx_node("Gemm", ["x", "w", "b"], ["y"], "g0", [_onnx_attr_int("transB", 1)]))
+        + _field_str(2, "eou_probe")
+        + _field_bytes(5, _onnx_tensor_proto("w", w))
+        + _field_bytes(5, _onnx_tensor_proto("b", b))
+        + _field_bytes(11, _onnx_value_info("x", ["batch", 8]))
+        + _field_bytes(12, _onnx_value_info("y", ["batch", 1]))
+    )
+    model_bytes = _field_varint(1, 8) + _field_str(2, "test") + _field_bytes(7, graph) + _field_bytes(8, _field_str(1, "") + _field_varint(2, 13))
+    eou_onnx_path = tmp_path / "eou_probe.onnx"
+    eou_onnx_path.write_bytes(model_bytes)
+
+    eou_onnx = EOUClassifier(model_path=eou_onnx_path)
+    eou_rule = EOUClassifier(model_path=None)
+    assert eou_onnx._session is not None
+    # Verify ONNX session alters probability relative to pure rule baseline
+    p_onnx = eou_onnx.score_utterance("Check server alpha.", silence_ms=300.0)
+    p_rule = eou_rule.score_utterance("Check server alpha.", silence_ms=300.0)
+    assert p_onnx != p_rule
+
+    # 2. Global ambient lighting jump across whole frame should NOT trigger fake lip velocity spike
+    vc = VisualCuesExtractor()
+    base_img = np.full((64, 64, 3), 80, dtype=np.uint8)
+    bright_img = np.full((64, 64, 3), 180, dtype=np.uint8)
+    vc.process_rgb_frame(base_img, 0)
+    flicker_feat = vc.process_rgb_frame(bright_img, 500)
+    assert flicker_feat.lip_velocity < 0.1
+
+    # 3. VAD Packet Loss Concealment conceals up to 2 dropped all-zero frames during active speech
+    vad = VADEngine(model_path=None)  # Test DSP+PLC directly
+    t = np.arange(320, dtype=np.float32) / 16000.0
+    speech = (np.sin(2.0 * np.pi * 180.0 * t) * 0.25 * 32767.0).astype(np.int16).tobytes()
+    r1 = vad.process_pcm(speech)
+    assert r1.is_speech is True
+    r_drop1 = vad.process_pcm(b"\x00" * 640)
+    assert vad._plc_frames_used == 1
+    assert r_drop1.vad_prob > 0.2
+
+
+@pytest.mark.asyncio
+async def test_real_mediapipe_facelandmarker_whisper_and_librispeech_vad() -> None:
+    from pathlib import Path
+    import soundfile as sf
+    from PIL import Image
+    from services.agent_core.arbitrator.vad_engine import VADEngine
+    from services.agent_core.perception.whisper_streaming import HAS_FASTER_WHISPER, WhisperStreamingASR
+
+    samples_dir = Path("c:/Producttolaunch/MYCOM/benchmarks/samples")
+    silero_onnx = Path("c:/Producttolaunch/MYCOM/training/artifacts/silero_vad_v5.onnx")
+    if silero_onnx.exists() and (samples_dir / "librispeech_00.wav").exists():
+        wav, sr = sf.read(str(samples_dir / "librispeech_00.wav"), dtype="float32")
+        speech = wav[int(0.5 * sr) : int(2.5 * sr)]
+        vad = VADEngine(model_path=silero_onnx)
+
+        # Clipped 10x signal MUST be rescued by 80 Hz HPF + soft limiter AGC + hysteresis
+        clipped = np.clip(speech * 10.0, -1.0, 1.0)
+        pcm = np.clip(clipped * 32767.0, -32768.0, 32767.0).astype(np.int16)
+        hits = sum(1 for i in range(0, len(pcm) - 319, 320) if vad.process_pcm(pcm[i : i + 320].tobytes()).is_speech)
+        assert hits >= 80
+
+        # Stationary white noise MUST NOT false-trigger above 10%
+        vad.reset()
+        rng = np.random.default_rng(7)
+        noise = np.clip(rng.normal(0.0, 0.25, size=sr) * 32767.0, -32768.0, 32767.0).astype(np.int16)
+        noise_hits = sum(1 for i in range(0, sr - 319, 320) if vad.process_pcm(noise[i : i + 320].tobytes()).is_speech)
+        assert noise_hits <= 2
+
+    face_path = samples_dir / "face_sample.png"
+    task_path = Path("c:/Producttolaunch/MYCOM/training/artifacts/face_landmarker.task")
+    if face_path.exists() and task_path.exists():
+        vc = VisualCuesExtractor(fps=2.0, landmarker_task_path=task_path)
+        try:
+            if vc.backend == "mediapipe_facelandmarker":
+                rgb = np.asarray(Image.open(face_path).convert("RGB"), dtype=np.uint8)
+                cues = vc.process_rgb_frame(rgb, 100)
+                assert cues.backend == "mediapipe_landmarks"
+        finally:
+            vc.close()
+
+    whisper_cache = Path("c:/Producttolaunch/MYCOM/.cache/whisper")
+    if HAS_FASTER_WHISPER and whisper_cache.exists() and (samples_dir / "librispeech_00.wav").exists():
+        asr = WhisperStreamingASR(model_id="tiny.en", device="cpu", compute_type="int8", load_model=True, download_root=whisper_cache)
+        wav_i16, _ = sf.read(str(samples_dir / "librispeech_00.wav"), dtype="int16")
+        upd = await asr.transcribe_chunk(wav_i16.tobytes(), is_final=True)
+        assert "quilter" in upd.full_text.lower()

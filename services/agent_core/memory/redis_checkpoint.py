@@ -9,6 +9,7 @@ import redis.asyncio as aioredis
 import structlog
 
 from services.agent_core.schemas import EpisodicIntentDAG, LatencyTelemetry
+from services.agent_core.security import redact_entities, redact_pii
 
 logger = structlog.get_logger(__name__)
 
@@ -54,7 +55,17 @@ class RedisCheckpointStore:
 
     async def save_dag(self, dag: EpisodicIntentDAG) -> None:
         key = f"fda:dag:{dag.session_id}"
-        payload = dag.model_dump_json()
+        sanitized_nodes = [
+            node.model_copy(
+                update={
+                    "utterance_span": redact_pii(node.utterance_span),
+                    "entities": redact_entities(node.entities),
+                }
+            )
+            for node in dag.nodes
+        ]
+        redacted_dag = dag.model_copy(update={"nodes": sanitized_nodes})
+        payload = redacted_dag.model_dump_json()
         await self._set_value(key, payload)
 
     async def load_dag(self, session_id: str) -> EpisodicIntentDAG | None:

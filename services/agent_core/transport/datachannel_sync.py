@@ -24,7 +24,10 @@ class DataChannelSync:
         "telemetry.dual_horizon",
         "telemetry.intent_dag",
         "telemetry.latency",
+        "telemetry.audio_out",
         "control.barge_in_flush",
+        "control.confirmation_required",
+        "control.ice_state",
     )
 
     def __init__(self, event_bus: EventBus) -> None:

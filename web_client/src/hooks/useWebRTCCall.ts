@@ -8,6 +8,8 @@ export interface WebRTCCallOptions {
   livekitToken?: string;
   onDataChannelMessage?: (jsonText: string) => void;
   onAudioFrame?: (pcmBase64: string, timestampMs: number) => void;
+  onVideoFrame?: (jpegBase64: string, width: number, height: number, timestampMs: number) => void;
+  onPlaybackAck?: (playedMs: number) => void;
 }
 
 export interface WebRTCCallState {
@@ -21,13 +23,8 @@ export interface WebRTCCallState {
   mediaError: string | null;
 }
 
-function floatTo16BitPcmBase64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i += 1) {
-    const clamped = Math.max(-1, Math.min(1, float32[i]));
-    int16[i] = clamped < 0 ? clamped * 32768 : clamped * 32767;
-  }
-  const bytes = new Uint8Array(int16.buffer);
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i += 1) {
     binary += String.fromCharCode(bytes[i]);
@@ -35,11 +32,24 @@ function floatTo16BitPcmBase64(float32: Float32Array): string {
   return btoa(binary);
 }
 
+function base64ToInt16ArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 export function useWebRTCCall(options: WebRTCCallOptions) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const roomRef = useRef<Room | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
+  const captureCtxRef = useRef<AudioContext | null>(null);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const playbackNodeRef = useRef<AudioWorkletNode | null>(null);
+  const videoTimerRef = useRef<number | null>(null);
+  const fpsModeRef = useRef<'idle_1fps' | 'active_2fps'>('idle_1fps');
 
   const [state, setState] = useState<WebRTCCallState>({
     inCall: false,
@@ -52,11 +62,36 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     mediaError: null,
   });
 
-  const stopMedia = useCallback(async () => {
-    if (audioCtxRef.current) {
-      await audioCtxRef.current.close();
-      audioCtxRef.current = null;
+  const enqueueAgentAudio = useCallback((pcmBase64: string, epoch: number) => {
+    const node = playbackNodeRef.current;
+    if (!node) return;
+    if (playbackCtxRef.current?.state === 'suspended') {
+      void playbackCtxRef.current.resume();
     }
+    const pcmBuffer = base64ToInt16ArrayBuffer(pcmBase64);
+    node.port.postMessage({ type: 'chunk', pcmBuffer, epoch }, [pcmBuffer]);
+  }, []);
+
+  const flushPlayback = useCallback((newEpoch?: number) => {
+    const node = playbackNodeRef.current;
+    if (!node) return;
+    node.port.postMessage({ type: 'flush', newEpoch });
+  }, []);
+
+  const stopMedia = useCallback(async () => {
+    if (videoTimerRef.current !== null) {
+      window.clearInterval(videoTimerRef.current);
+      videoTimerRef.current = null;
+    }
+    if (captureCtxRef.current) {
+      await captureCtxRef.current.close();
+      captureCtxRef.current = null;
+    }
+    if (playbackCtxRef.current) {
+      await playbackCtxRef.current.close();
+      playbackCtxRef.current = null;
+    }
+    playbackNodeRef.current = null;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -81,10 +116,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
       setState((prev) => ({ ...prev, mediaError: null }));
       try {
         if (options.livekitUrl && options.livekitToken) {
-          const room = new Room({
-            adaptiveStream: true,
-            dynacast: true,
-          });
+          const room = new Room({ adaptiveStream: true, dynacast: true });
           room.on(RoomEvent.DataReceived, (payload: Uint8Array) => {
             const text = new TextDecoder().decode(payload);
             options.onDataChannelMessage?.(text);
@@ -123,30 +155,64 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
           videoRef.current.srcObject = stream;
         }
 
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const ctx = new AudioCtx({ sampleRate: 16000 });
-        audioCtxRef.current = ctx;
-        const source = ctx.createMediaStreamSource(stream);
-        const processor = ctx.createScriptProcessor(512, 1, 1);
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
-        processor.onaudioprocess = (ev) => {
-          const input = ev.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < input.length; i += 1) {
-            sumSq += input[i] * input[i];
+        // 16kHz Capture Context -> AudioWorkletNode (zero connection to speakers)
+        const capCtx = new AudioCtx({ sampleRate: 16000 });
+        captureCtxRef.current = capCtx;
+        await capCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
+        const source = capCtx.createMediaStreamSource(stream);
+        const capNode = new AudioWorkletNode(capCtx, 'duplex-capture-processor');
+        capNode.port.onmessage = (ev) => {
+          const msg = ev.data as { type: string; pcmBuffer: ArrayBuffer; rms: number };
+          if (msg?.type === 'capture_frame') {
+            const level = Math.min(1, msg.rms * 8);
+            const nextFps = level > 0.15 ? 'active_2fps' : 'idle_1fps';
+            fpsModeRef.current = nextFps;
+            setState((prev) => ({ ...prev, inputLevel: level, videoFpsMode: nextFps }));
+            options.onAudioFrame?.(arrayBufferToBase64(msg.pcmBuffer), Date.now());
           }
-          const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-          const level = Math.min(1, rms * 8);
-          setState((prev) => ({
-            ...prev,
-            inputLevel: level,
-            videoFpsMode: level > 0.15 ? 'active_2fps' : 'idle_1fps',
-          }));
-          options.onAudioFrame?.(floatTo16BitPcmBase64(input), Date.now());
         };
+        source.connect(capNode);
 
-        source.connect(processor);
-        processor.connect(ctx.destination);
+        // 24kHz Outbound Playback Context -> AudioWorkletNode -> Speaker
+        const playCtx = new AudioCtx({ sampleRate: 24000 });
+        playbackCtxRef.current = playCtx;
+        await playCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
+        const playNode = new AudioWorkletNode(playCtx, 'duplex-playback-processor');
+        playNode.port.onmessage = (ev) => {
+          const msg = ev.data as { type: string; playedMs?: number };
+          if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
+            options.onPlaybackAck?.(msg.playedMs);
+          }
+        };
+        playNode.connect(playCtx.destination);
+        playbackNodeRef.current = playNode;
+
+        // Adaptive 1-2 FPS video keyframe sampler over canvas
+        if (withVideo && options.onVideoFrame) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 384;
+          canvas.height = 288;
+          const ctx2d = canvas.getContext('2d');
+          let lastSampleMs = 0;
+          videoTimerRef.current = window.setInterval(() => {
+            const video = videoRef.current;
+            if (!video || !ctx2d || video.readyState < 2) return;
+            const now = Date.now();
+            const minInterval = fpsModeRef.current === 'active_2fps' ? 500 : 1000;
+            if (now - lastSampleMs < minInterval) return;
+            lastSampleMs = now;
+            ctx2d.drawImage(video, 0, 0, 384, 288);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+            const jpegB64 = dataUrl.split(',')[1] ?? '';
+            if (jpegB64) {
+              options.onVideoFrame?.(jpegB64, 384, 288, now);
+            }
+          }, 250);
+        }
 
         setState((prev) => ({
           ...prev,
@@ -199,5 +265,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     stopCall: stopMedia,
     toggleMic,
     toggleCam,
+    enqueueAgentAudio,
+    flushPlayback,
   };
 }

@@ -94,3 +94,84 @@ async def test_recovery_cache_resumes_within_6s_and_expires_after_6s() -> None:
     await rollback.rollback_on_interrupt(played_audio_ms=1050.0, apply_jitter_compensation=False, now_monotonic=300.0)
     expired = recovery.attempt_recovery(store, "go ahead", now_monotonic=306.1)
     assert expired is None
+
+
+def test_kokoro_token_timestamp_extraction_and_rms_valley_alignment() -> None:
+    from types import SimpleNamespace
+    import numpy as np
+    from services.agent_core.synthesis.kokoro_engine import KokoroEngine
+
+    engine = KokoroEngine(sample_rate_hz=24000, load_pipeline=False)
+
+    # 1. Verify _synth_kokoro extracts native KPipeline result.tokens start_ts/end_ts directly
+    wav = np.concatenate([
+        np.ones(4800, dtype=np.float32) * 0.2,
+        np.zeros(2400, dtype=np.float32),
+        np.ones(7200, dtype=np.float32) * 0.2,
+    ])
+    fake_tokens = [
+        SimpleNamespace(text="Check", start_ts=0.0, end_ts=0.20),
+        SimpleNamespace(text="alpha", start_ts=0.30, end_ts=0.60),
+    ]
+    engine._pipeline = lambda clause, voice=None: [SimpleNamespace(audio=wav, tokens=fake_tokens)]
+    _, aligned_toks, end_ms = engine._synth_kokoro("Check alpha", ["Check", "alpha"], 0, 0.0)
+    assert aligned_toks[0].start_ms == 0.0
+    assert aligned_toks[0].end_ms == 200.0
+    assert aligned_toks[1].start_ms == 300.0
+    assert aligned_toks[1].end_ms == 600.0
+    assert end_ms == 600.0
+
+    # 2. Verify RMS-valley acoustic alignment fallback snaps boundaries to low-energy gap
+    engine._pipeline = lambda clause, voice=None: [SimpleNamespace(audio=wav, tokens=None)]
+    _, aligned_acoustic, _ = engine._synth_kokoro("Check alpha", ["Check", "alpha"], 0, 0.0)
+    assert aligned_acoustic[0].end_ms < aligned_acoustic[1].end_ms
+    assert 150.0 <= aligned_acoustic[0].end_ms <= 330.0
+
+
+@pytest.mark.asyncio
+async def test_real_pykokoro_neural_word_timings_and_rollback() -> None:
+    from pathlib import Path
+    from services.agent_core.synthesis.kokoro_engine import KokoroEngine, HAS_PYKOKORO
+    from services.agent_core.transport.audio_ring_buffer import AudioRingBuffer
+
+    cache_dir = Path("c:/Producttolaunch/MYCOM/.cache/pykokoro")
+    if not HAS_PYKOKORO or not cache_dir.exists():
+        pytest.skip("pykokoro local cache not populated")
+
+    engine = KokoroEngine(sample_rate_hz=24000, load_pipeline=True, cache_dir=cache_dir)
+    assert engine.pipeline_loaded is True
+    try:
+        ring = AudioRingBuffer(sample_rate_hz=24000, capacity_ms=8000, jitter_compensation_ms=45.0)
+        store = DualHorizonStore(recovery_ttl_sec=6.0, commit_ratio=0.5)
+        rollback = RollbackEngine(store=store, jitter_compensation_ms=45.0)
+
+        epoch = ring.begin_turn("real_kokoro_01")
+        store.begin_assistant_turn("real_kokoro_01")
+        sentence = "I checked server alpha and its CPU utilization looks steady now."
+        tokens = []
+        async for chunk in engine.synthesize_stream(sentence):
+            tokens.extend(chunk.word_alignments)
+            store.append_speculative_tokens(chunk.word_alignments)
+            ring.write_pcm(chunk.pcm_s16le, epoch=epoch)
+
+        assert len(tokens) == len(sentence.split())
+        assert all(tok.end_ms > tok.start_ms for tok in tokens)
+        assert tokens == sorted(tokens, key=lambda t: t.start_ms)
+
+        cut_bytes = int(ring.available_bytes * 0.50)
+        cut_bytes -= cut_bytes % ring.bytes_per_sample
+        ring.read_pcm(cut_bytes)
+        receipt = ring.flush()
+
+        heard_ms = max(0.0, receipt.played_audio_ms - ring.jitter_compensation_ms)
+        gt_words = [
+            tok.word for tok in tokens if tok.start_ms + 0.5 * (tok.end_ms - tok.start_ms) <= heard_ms
+        ]
+        state = await rollback.rollback_on_interrupt(played_audio_ms=receipt.played_audio_ms, apply_jitter_compensation=True)
+        pred_words = state.committed_transcript_after_rollback.replace("[INTERRUPTED_BY_USER]", "").split()
+        assert pred_words == gt_words
+        assert len(pred_words) > 0
+        assert len(state.rolled_back_words) > 0
+        assert state.rolled_back_words[-1] not in pred_words
+    finally:
+        engine.close()

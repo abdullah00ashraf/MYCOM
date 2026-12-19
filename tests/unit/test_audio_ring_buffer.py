@@ -63,3 +63,14 @@ def test_unaligned_pcm_raises_value_error() -> None:
     buf = AudioRingBuffer(sample_rate_hz=24000, channels=1, capacity_ms=200)
     with pytest.raises(ValueError, match="aligned"):
         buf.write_pcm(b"\x01\x02\x03")
+
+
+def test_ring_buffer_overflow_backpressure_counters() -> None:
+    buf = AudioRingBuffer(sample_rate_hz=24000, channels=1, capacity_ms=50)
+    ep = buf.begin_turn("turn_ovf")
+    # Capacity is 50ms = 2400 bytes; writing 3000 bytes must record 600 overflow bytes
+    written = buf.write_pcm(b"\x01\x02" * 1500, epoch=ep)
+    assert written == 2400
+    assert buf.free_bytes == 0
+    assert buf.overflow_events == 1
+    assert buf.last_overflow_bytes == 600

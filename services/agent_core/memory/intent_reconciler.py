@@ -36,7 +36,7 @@ _SUPERSEDE_CUES = (
 )
 
 _STACK_SPLIT_PATTERN = re.compile(
-    r"\b(?:and also|also|plus|and then|as well as)\b",
+    r"\b(?:and also|and don't forget to|don't forget to|and remind me to|also|plus|and then|as well as)\b",
     flags=re.IGNORECASE,
 )
 
@@ -66,6 +66,10 @@ def extract_entities(text: str) -> dict[str, Any]:
     if node_match:
         entities["target_node"] = f"node_{node_match.group(1)}"
 
+    service_match = re.search(r"\bservice\s+([a-z0-9_-]+)\b", lower)
+    if service_match:
+        entities["target_service"] = f"service_{service_match.group(1)}"
+
     if "staging" in lower:
         entities["environment"] = "staging"
     elif "prod" in lower or "production" in lower:
@@ -76,7 +80,7 @@ def extract_entities(text: str) -> dict[str, Any]:
         entities["destination"] = city_match.group(1).title()
 
     time_match = re.search(
-        r"\b((?:next|this)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s+(?:morning|afternoon|evening))?|tomorrow(?:\s+(?:morning|evening))?)\b",
+        r"\b((?:(?:next|this)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s+(?:morning|afternoon|evening))?|tomorrow(?:\s+(?:morning|evening))?)\b",
         text,
         flags=re.IGNORECASE,
     )
@@ -103,6 +107,52 @@ def extract_entities(text: str) -> dict[str, Any]:
     return entities
 
 
+_CONFLICT_SLOTS = (
+    "time_constraint",
+    "target_node",
+    "target_service",
+    "environment",
+    "destination",
+)
+
+
+_REPAIR_FILLER_RE = re.compile(r"^(?:um+|uh+|er+|make it|change to|switch to)\b", flags=re.IGNORECASE)
+
+
+def _has_slot_conflict(
+    primary_active: IntentNode,
+    new_entities: dict[str, Any],
+    clause_lower: str,
+    ts: int,
+    previous_partial: str,
+    window_ms: float,
+) -> bool:
+    """Returns True when a post-pause or repair clause overwrites an active slot within window."""
+    within_window = bool(previous_partial.strip()) or (
+        abs(ts - primary_active.timestamp_ms) <= window_ms
+    )
+    if not within_window:
+        return False
+
+    # Standalone fresh multi-turn commands ("Check node c4") with no post-pause context
+    # should create NEW_INTENT rather than overwriting unrelated prior active/queued topics,
+    # unless it's a short repair/hesitation clause or explicit post-pause continuation.
+    is_post_pause_or_repair = (
+        bool(previous_partial.strip())
+        or ("action" not in new_entities)
+        or bool(_REPAIR_FILLER_RE.match(clause_lower))
+    )
+    if not is_post_pause_or_repair:
+        return False
+
+    for slot in _CONFLICT_SLOTS:
+        old_val = primary_active.entities.get(slot)
+        new_val = new_entities.get(slot)
+        if old_val and new_val and str(old_val).strip().lower() != str(new_val).strip().lower():
+            return True
+    return False
+
+
 class IntentReconciler:
     """Reconciles pre-pause and post-pause utterances into EpisodicIntentDAG mutations."""
 
@@ -112,11 +162,13 @@ class IntentReconciler:
         reconciler_model: str = "Qwen/Qwen2.5-3B-Instruct",
         use_remote_llm: bool = False,
         timeout_ms: float = 25.0,
+        reconciliation_window_ms: float = 15000.0,
     ) -> None:
         self.reconciler_url = reconciler_url
         self.reconciler_model = reconciler_model
         self.use_remote_llm = use_remote_llm
         self.timeout_sec = max(0.02, timeout_ms / 1000.0)
+        self.reconciliation_window_ms = max(1000.0, reconciliation_window_ms)
 
     async def reconcile(
         self,
@@ -236,11 +288,14 @@ class IntentReconciler:
         t0_ns: int,
     ) -> list[ReconciliationResult]:
         results: list[ReconciliationResult] = []
+        normalized_new = new_utterance.lstrip(" .,…—-").strip()
 
-        # Split compound multi-clause turn on stacking connectors ("and also", "plus", "and then")
-        raw_clauses = [c.strip(" ,.") for c in _STACK_SPLIT_PATTERN.split(new_utterance) if c.strip(" ,.")]
+        # Split compound multi-clause turn on stacking connectors ("and also", "and don't forget to", etc.)
+        raw_clauses = [c.strip(" ,.…—") for c in _STACK_SPLIT_PATTERN.split(normalized_new) if c.strip(" ,.…—")]
         if not raw_clauses:
-            raw_clauses = [new_utterance]
+            raw_clauses = [normalized_new]
+
+        starts_with_stack = _STACK_SPLIT_PATTERN.match(normalized_new) is not None
 
         # Ensure pre-pause partial is anchored as an intent if DAG is still empty
         if previous_partial.strip() and not dag.active_intents() and not dag.snapshot().nodes:
@@ -269,11 +324,7 @@ class IntentReconciler:
             active_nodes = dag.active_intents()
             primary_active: IntentNode | None = active_nodes[0] if active_nodes else None
 
-            if idx > 0 or (
-                idx == 0
-                and primary_active is not None
-                and _STACK_SPLIT_PATTERN.match(new_utterance.strip()) is not None
-            ):
+            if idx > 0 or (idx == 0 and primary_active is not None and starts_with_stack):
                 # Stacked secondary request -> APPEND_QUEUE linked to active node
                 deps = [primary_active.intent_id] if primary_active else []
                 # Inherit target_node if omitted in stacked clause ("and also give me the memory stats")
@@ -298,12 +349,26 @@ class IntentReconciler:
                 )
                 continue
 
-            is_supersede = any(cue in clause_lower for cue in _SUPERSEDE_CUES)
-            if primary_active is not None and is_supersede:
+            is_cue_supersede = any(cue in clause_lower for cue in _SUPERSEDE_CUES)
+            is_slot_conflict = (
+                primary_active is not None
+                and _has_slot_conflict(
+                    primary_active=primary_active,
+                    new_entities=entities,
+                    clause_lower=clause_lower,
+                    ts=ts,
+                    previous_partial=previous_partial,
+                    window_ms=self.reconciliation_window_ms,
+                )
+            )
+            if primary_active is not None and (is_cue_supersede or is_slot_conflict):
+                merged_entities = dict(entities)
+                if "action" not in merged_entities and "action" in primary_active.entities:
+                    merged_entities["action"] = primary_active.entities["action"]
                 node = dag.supersede_intent(
                     old_intent_id=primary_active.intent_id,
                     new_utterance_span=clause,
-                    new_entities=entities,
+                    new_entities=merged_entities,
                     priority=1,
                     timestamp_ms=ts,
                 )

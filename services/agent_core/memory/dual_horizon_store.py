@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field
 
 from services.agent_core.schemas import DualHorizonState, GenerationState, SpeculativeToken
+from services.agent_core.security import redact_pii
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ class DualHorizonStore:
         return self._active_turn_id
 
     def add_user_turn(self, turn_id: str, text: str, timestamp_ms: int | None = None) -> None:
-        cleaned = text.strip()
+        cleaned = redact_pii(text.strip())
         if not cleaned:
             return
         ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)

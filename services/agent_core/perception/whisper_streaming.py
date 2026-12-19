@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+from pathlib import Path
 import time
 
 import numpy as np
@@ -16,6 +18,8 @@ from services.agent_core.perception.base_asr import (
 
 logger = structlog.get_logger(__name__)
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_WHISPER_CACHE = PROJECT_ROOT / ".cache" / "whisper"
 HAS_FASTER_WHISPER = importlib.util.find_spec("faster_whisper") is not None
 
 
@@ -24,19 +28,21 @@ class WhisperStreamingASR(BaseStreamingASR):
 
     def __init__(
         self,
-        model_id: str = "Systran/faster-whisper-large-v3-turbo",
+        model_id: str = "tiny.en",
         device: str = "cpu",
         compute_type: str = "int8",
         sample_rate_hz: int = 16000,
         local_agreement_k: int = 2,
         language: str = "en",
         load_model: bool = False,
+        download_root: str | Path | None = None,
     ) -> None:
         self.model_id = model_id
         self.device = device
         self.compute_type = compute_type
         self.sample_rate_hz = sample_rate_hz
         self.language = language
+        self.download_root = Path(download_root) if download_root is not None else DEFAULT_WHISPER_CACHE
         self._agreement = LocalAgreementBuffer(k=local_agreement_k)
         self._pcm_buffer = bytearray()
         self._model = None
@@ -44,8 +50,14 @@ class WhisperStreamingASR(BaseStreamingASR):
         if load_model and HAS_FASTER_WHISPER:
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-            self._model = WhisperModel(model_id, device=device, compute_type=compute_type)
-            logger.info("faster_whisper_loaded", model_id=model_id, device=device)
+            self.download_root.mkdir(parents=True, exist_ok=True)
+            self._model = WhisperModel(
+                model_id,
+                device=device,
+                compute_type=compute_type,
+                download_root=str(self.download_root),
+            )
+            logger.info("faster_whisper_loaded", model_id=model_id, device=device, compute_type=compute_type)
 
     @property
     def model_loaded(self) -> bool:
@@ -92,14 +104,18 @@ class WhisperStreamingASR(BaseStreamingASR):
                 latency_ms=round(elapsed_ms, 3),
             )
 
-        segments, _ = self._model.transcribe(
-            audio,
-            language=self.language,
-            beam_size=1,
-            vad_filter=False,
-            condition_on_previous_text=False,
-        )
-        hypothesis = " ".join(seg.text.strip() for seg in segments).strip()
+        def _run_whisper() -> str:
+            assert self._model is not None
+            segments, _ = self._model.transcribe(
+                audio,
+                language=self.language,
+                beam_size=1,
+                vad_filter=False,
+                condition_on_previous_text=False,
+            )
+            return " ".join(seg.text.strip() for seg in segments).strip()
+
+        hypothesis = await asyncio.to_thread(_run_whisper)
         update = self._agreement.push_hypothesis(hypothesis, is_final=is_final)
         elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
         return TranscriptUpdate(

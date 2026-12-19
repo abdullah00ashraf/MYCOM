@@ -1,4 +1,4 @@
-"""Synthetic Frantic Caller simulator injecting noise, backchannels, pauses, and mid-turn pivots."""
+"""Real-PCM Frantic Caller simulator injecting acoustic speech, noise, pauses, and mid-turn pivots."""
 
 from __future__ import annotations
 
@@ -7,14 +7,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from services.agent_core.arbitrator.prosody_analyzer import ProsodyFeatures
-from services.agent_core.arbitrator.vad_engine import VADFrameResult
-from services.agent_core.arbitrator.visual_cues import VisualCueFeatures
+from services.agent_core.arbitrator.visual_cues import VisualCuesExtractor
 from services.agent_core.main import CallingAgentSession
 from services.agent_core.schemas import (
     AgentSpeechState,
     IntentStatus,
-    PitchContour,
     TurnClassification,
 )
 
@@ -33,87 +30,117 @@ class FranticCallerReport:
     recovery_passed: bool
 
 
-def make_sine_pcm(freq_hz: float, duration_ms: int, amplitude: float, sample_rate_hz: int = 16000) -> bytes:
-    t = np.arange(int((duration_ms / 1000.0) * sample_rate_hz), dtype=np.float32) / sample_rate_hz
-    wave = np.sin(2.0 * np.pi * freq_hz * t) * amplitude
-    return np.clip(wave * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+def synth_formant_frames(
+    duration_ms: int,
+    f0_hz: float = 168.0,
+    amplitude: float = 0.14,
+    sample_rate_hz: int = 16000,
+) -> list[bytes]:
+    """Generates contiguous 20ms 16kHz PCM frames with multi-harmonic speech formants."""
+    n_samples = int((duration_ms / 1000.0) * sample_rate_hz)
+    t = np.arange(n_samples, dtype=np.float32) / sample_rate_hz
+    f0_traj = f0_hz + 14.0 * np.sin(2.0 * np.pi * 3.0 * t)
+    phase = 2.0 * np.pi * np.cumsum(f0_traj) / sample_rate_hz
+    syllable_env = 0.65 + 0.35 * np.sin(2.0 * np.pi * 4.5 * t)
+    wave = (
+        0.50 * np.sin(phase)
+        + 0.30 * np.sin(2.0 * phase)
+        + 0.20 * np.sin(3.0 * phase)
+    ) * amplitude * syllable_env
+    pcm = np.clip(wave * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    step = int(0.02 * sample_rate_hz)
+    return [pcm[i : i + step].tobytes() for i in range(0, len(pcm), step) if len(pcm[i : i + step]) == step]
 
 
-def make_noise_pcm(duration_ms: int, amplitude: float = 0.01, seed: int = 0, sample_rate_hz: int = 16000) -> bytes:
+def synth_cough_frames(duration_ms: int, amplitude: float = 0.25, seed: int = 9, sample_rate_hz: int = 16000) -> list[bytes]:
     rng = np.random.default_rng(seed)
-    n = int((duration_ms / 1000.0) * sample_rate_hz)
-    noise = rng.normal(0.0, amplitude, size=n).astype(np.float32)
-    return np.clip(noise * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+    n_samples = int((duration_ms / 1000.0) * sample_rate_hz)
+    noise = rng.normal(0.0, amplitude, size=n_samples).astype(np.float32)
+    pcm = np.clip(noise * 32767.0, -32768.0, 32767.0).astype(np.int16)
+    step = int(0.02 * sample_rate_hz)
+    return [pcm[i : i + step].tobytes() for i in range(0, len(pcm), step) if len(pcm[i : i + step]) == step]
+
+
+def _make_nod_landmarks(nose_y: float, aperture: float = 0.05) -> np.ndarray:
+    pts = np.zeros((478, 2), dtype=np.float32)
+    pts[VisualCuesExtractor.LEFT_MOUTH_CORNER] = [0.40, 0.70]
+    pts[VisualCuesExtractor.RIGHT_MOUTH_CORNER] = [0.60, 0.70]
+    pts[VisualCuesExtractor.UPPER_INNER_LIP] = [0.50, 0.70 - aperture * 0.5]
+    pts[VisualCuesExtractor.LOWER_INNER_LIP] = [0.50, 0.70 + aperture * 0.5]
+    pts[VisualCuesExtractor.LEFT_EYE_OUTER] = [0.35, 0.40]
+    pts[VisualCuesExtractor.LEFT_EYE_INNER] = [0.45, 0.40]
+    pts[VisualCuesExtractor.RIGHT_EYE_INNER] = [0.55, 0.40]
+    pts[VisualCuesExtractor.RIGHT_EYE_OUTER] = [0.65, 0.40]
+    pts[VisualCuesExtractor.LEFT_IRIS_CENTER] = [0.40, 0.40]
+    pts[VisualCuesExtractor.RIGHT_IRIS_CENTER] = [0.60, 0.40]
+    pts[VisualCuesExtractor.NOSE_TIP] = [0.50, nose_y]
+    return pts
 
 
 async def run_frantic_caller_suite() -> FranticCallerReport:
-    """Runs all synthetic full-duplex stress scenarios and measures FIRR, L_stop, and MCRS."""
+    """Runs end-to-end real-PCM full-duplex scenarios through Layer 1-5 (no mocked Layer 2 structs)."""
     session = CallingAgentSession(session_id="bench_frantic_01")
     await session.start()
 
     try:
         # ------------------------------------------------------------------
-        # 1. Backchannel & Ambient Noise Bypass Evaluation -> FIRR
+        # 1. End-to-End Real-PCM Backchannel & Cough Bypass Evaluation -> FIRR
         # ------------------------------------------------------------------
         backchannel_cases = [
-            ("uh-huh", 240.0, 0.78, True),
-            ("yeah", 200.0, 0.72, True),
-            ("mm-hmm", 260.0, 0.80, True),
-            ("okay", 210.0, 0.65, False),
-            ("right", 190.0, 0.75, True),
-            ("got it", 280.0, 0.60, False),
-            ("sure", 220.0, 0.68, True),
-            ("i see", 250.0, 0.64, True),
-            ("yep", 170.0, 0.70, False),
-            ("", 40.0, 0.0, False),  # short cough / click transient
-            ("", 60.0, 0.0, False),  # brief ambient pop
-            ("ok", 180.0, 0.82, True),
+            ("uh-huh", 220, True),
+            ("yeah", 200, True),
+            ("mm-hmm", 240, True),
+            ("okay", 200, False),
+            ("right", 180, True),
+            ("got it", 240, False),
+            ("sure", 220, True),
+            ("i see", 240, True),
+            ("yep", 180, False),
+            ("", 220, False),  # 220ms broadband cough transient
+            ("", 120, False),  # 120ms ambient burst
+            ("ok", 180, True),
         ]
 
         bypassed = 0
-        for text, dur_ms, nod_prob, nod_flag in backchannel_cases:
-            vad_res = VADFrameResult(
-                vad_prob=0.82 if text else 0.32,
-                is_speech=bool(text),
-                speech_duration_ms=dur_ms,
-                silence_duration_ms=0.0,
-                backend="bench_probe",
+        for idx, (text, dur_ms, has_nod) in enumerate(backchannel_cases):
+            session.vad.reset()
+            session.prosody.reset()
+            session.visual_cues.reset()
+            session.asr.reset()
+            session._partial_transcript_buf = ""
+            session.agent_state = AgentSpeechState.SPEAKING
+
+            # Feed real MediaPipe landmark sequence if user is nodding
+            if has_nod:
+                for step_i, ny in enumerate([0.50, 0.54, 0.50, 0.46, 0.50]):
+                    session._latest_visual = session.visual_cues.extract_from_landmarks(
+                        _make_nod_landmarks(ny, aperture=0.06),
+                        timestamp_ms=step_i * 250,
+                    )
+            else:
+                session._latest_visual = session.visual_cues.extract_from_landmarks(
+                    _make_nod_landmarks(0.50, aperture=0.02),
+                    timestamp_ms=0,
+                )
+
+            frames = (
+                synth_formant_frames(dur_ms, amplitude=0.11)
+                if text
+                else synth_cough_frames(dur_ms, amplitude=0.28, seed=idx + 1)
             )
-            prosody_res = ProsodyFeatures(
-                rms_energy=0.06,
-                noise_floor_rms=0.03,
-                rel_energy=1.6,
-                pitch_hz=175.0,
-                pitch_slope_hz_per_sec=2.0,
-                falling_pitch_prob=0.0,
-                energy_decay_ratio=0.1,
-                contour=PitchContour.FLAT_AFFIRMATIVE,
-            )
-            vis_res = VisualCueFeatures(
-                lip_aperture_ratio=0.22 if text else 0.04,
-                lip_velocity=0.20 if text else 0.03,
-                gaze_averted=False,
-                gaze_aversion_prob=0.05,
-                head_nod_detected=nod_flag,
-                head_nod_prob=nod_prob,
-                backend="bench_landmarks",
-            )
-            dec = session.fusion.evaluate(
-                agent_state=AgentSpeechState.SPEAKING,
-                vad=vad_res,
-                prosody=prosody_res,
-                visual=vis_res,
-                transcript=text,
-                timestamp_ms=int(time.time() * 1000),
-            )
-            # Bypassed if NOT classified as HARD_BARGE_IN
-            if dec is None or dec.classification != TurnClassification.HARD_BARGE_IN:
+            interrupted = False
+            for f_idx, frame in enumerate(frames):
+                hint = text if (text and f_idx == len(frames) - 1) else None
+                dec = await session.ingest_audio_frame(frame, transcript_hint=hint)
+                if dec is not None and dec.classification == TurnClassification.HARD_BARGE_IN:
+                    interrupted = True
+            if not interrupted:
                 bypassed += 1
 
         firr_pct = (bypassed / len(backchannel_cases)) * 100.0
 
         # ------------------------------------------------------------------
-        # 2. Hard Barge-In Stop Latency (L_stop P50 / P95)
+        # 2. Hard Barge-In Stop Latency (L_stop P50 / P95) via ingest_audio_frame
         # ------------------------------------------------------------------
         stop_latencies: list[float] = []
         for idx in range(25):
@@ -125,10 +152,21 @@ async def run_frantic_caller_suite() -> FranticCallerReport:
                 session.store.append_speculative_tokens(chunk.word_alignments)
                 session.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
 
-            session.ring_buffer.read_pcm(12000)  # ~250ms played
+            session.ring_buffer.read_pcm(12000)
+            session.agent_state = AgentSpeechState.SPEAKING
+            session.vad.reset()
+            session.prosody.reset()
+            session.asr.reset()
+            session._partial_transcript_buf = ""
+
+            loud_frames = synth_formant_frames(520, amplitude=0.35)
+            # Pre-feed speech frames, then time the final onset crossing HARD_BARGE_IN
+            for lf in loud_frames[:-1]:
+                await session.ingest_audio_frame(lf)
             t0 = time.perf_counter_ns()
-            receipt, _ = await session.handle_hard_barge_in()
+            dec = await session.ingest_audio_frame(loud_frames[-1], transcript_hint="wait stop")
             elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            assert dec is not None and dec.classification == TurnClassification.HARD_BARGE_IN
             assert session.ring_buffer.available_bytes == 0
             stop_latencies.append(round(elapsed_ms, 4))
 
@@ -168,10 +206,10 @@ async def run_frantic_caller_suite() -> FranticCallerReport:
                 "get_cpu_stats",
             ),
             (
-                "Pull logs for server 1",
-                "wait actually check server 2 first, and also give me the memory stats",
-                "node_1",
-                "node_2",
+                "Explain the auth bug on service X",
+                "wait, skip service X, check service Y instead, and don't forget to summarize the memory spike",
+                "service X",
+                "service Y",
                 "get_memory_stats",
             ),
         ]
@@ -220,7 +258,7 @@ async def run_frantic_caller_suite() -> FranticCallerReport:
             ):
                 rec_sess.store.append_speculative_tokens(chunk.word_alignments)
                 rec_sess.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
-            rec_sess.ring_buffer.read_pcm(24000)  # 500ms played
+            rec_sess.ring_buffer.read_pcm(24000)
             _, dh_after_barge = await rec_sess.handle_hard_barge_in()
             rec_state = await rec_sess.process_user_utterance("oh sorry, go ahead")
             recovery_ok = (

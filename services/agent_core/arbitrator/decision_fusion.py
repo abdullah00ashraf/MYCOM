@@ -1,8 +1,9 @@
-"""Multimodal Turn Arbitrator Decision Fusion implementing Section 5.1 scoring equations."""
+"""Multimodal Turn Arbitrator Decision Fusion implementing Section 5.1 & SOFT_CORRECTION."""
 
 from __future__ import annotations
 
 import math
+import re
 import time
 from pathlib import Path
 
@@ -29,8 +30,21 @@ def _sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-x_clamped))
 
 
+def _compile_word_boundary_pattern(terms: tuple[str, ...]) -> re.Pattern[str] | None:
+    cleaned = [re.escape(t.strip()) for t in terms if t.strip()]
+    if not cleaned:
+        return None
+    return re.compile(r"\b(?:" + "|".join(cleaned) + r")\b", flags=re.IGNORECASE)
+
+
+_SOFT_CORRECTION_PATTERN = re.compile(
+    r"\b(?:i mean|sorry i meant|or rather|make that|change that to|actually make it)\b",
+    flags=re.IGNORECASE,
+)
+
+
 class DecisionFusion:
-    """Routes multimodal turn signals into BACKCHANNEL | THINKING_PAUSE | HARD_BARGE_IN | END_OF_TURN."""
+    """Routes signals into BACKCHANNEL | THINKING_PAUSE | SOFT_CORRECTION | HARD_BARGE_IN | END_OF_TURN."""
 
     def __init__(
         self,
@@ -40,6 +54,9 @@ class DecisionFusion:
         self.settings = settings or ArbitratorSettings()
         self.eou = eou_classifier or EOUClassifier()
         self._onnx_session: ort.InferenceSession | None = None
+
+        self._stop_pattern = _compile_word_boundary_pattern(self.settings.imperative_stops)
+        self._backchannel_pattern = _compile_word_boundary_pattern(self.settings.backchannel_affirmations)
 
         if self.settings.onnx_classifier_enabled:
             onnx_path = Path(self.settings.onnx_classifier_path)
@@ -117,7 +134,7 @@ class DecisionFusion:
         )
 
         eou_prob = self.eou.score_utterance(transcript, silence_ms=vad.silence_duration_ms)
-        lower_text = transcript.strip().lower()
+        cleaned_text = transcript.strip()
 
         if agent_state == AgentSpeechState.SPEAKING:
             return self._evaluate_while_agent_speaking(
@@ -125,7 +142,7 @@ class DecisionFusion:
                 prosody=prosody,
                 vis=vis,
                 eou_prob=eou_prob,
-                lower_text=lower_text,
+                text=cleaned_text,
                 ts=ts,
             )
 
@@ -134,7 +151,7 @@ class DecisionFusion:
             prosody=prosody,
             vis=vis,
             eou_prob=eou_prob,
-            lower_text=lower_text,
+            text=cleaned_text,
             ts=ts,
         )
 
@@ -144,13 +161,16 @@ class DecisionFusion:
         prosody: ProsodyFeatures,
         vis: VisualCueFeatures,
         eou_prob: float,
-        lower_text: str,
+        text: str,
         ts: int,
     ) -> TurnArbitrationDecision | None:
-        has_stop_token = any(stop in lower_text for stop in self.settings.imperative_stops if lower_text)
-        has_affirmative = any(aff in lower_text for aff in self.settings.backchannel_affirmations if lower_text)
+        has_stop_token = bool(text and self._stop_pattern and self._stop_pattern.search(text))
+        has_affirmative = bool(text and self._backchannel_pattern and self._backchannel_pattern.search(text))
+        has_soft_correction = bool(text and _SOFT_CORRECTION_PATTERN.search(text))
 
-        if not vad.is_speech and not has_stop_token and not has_affirmative and not vis.head_nod_detected:
+        # Gate on active speech, visual nod, or live-energy imperative stop (avoids 32ms VAD window lag on "wait"/"stop")
+        live_stop_onset = has_stop_token and prosody.rel_energy >= 1.4
+        if not vad.is_speech and not vis.head_nod_detected and not live_stop_onset:
             return None
 
         interrupt_score = self.compute_interrupt_score(
@@ -161,7 +181,6 @@ class DecisionFusion:
             head_nod_prob=vis.head_nod_prob,
         )
 
-        # Optional ONNX backchannel/interrupt probability blending
         if self._onnx_session is not None:
             interrupt_score = self._blend_onnx_interrupt(
                 base_score=interrupt_score,
@@ -195,7 +214,15 @@ class DecisionFusion:
                 action_directive=ActionDirective.FLUSH_AUDIO_AND_ROLLBACK,
             )
 
-        # Backchannel: low interrupt score + affirmative token or nod/short flat utterance
+        if has_soft_correction and interrupt_score < w.theta_hard_barge_in:
+            return TurnArbitrationDecision(
+                timestamp_ms=ts,
+                classification=TurnClassification.SOFT_CORRECTION,
+                confidence=0.82,
+                signals=signals,
+                action_directive=ActionDirective.RECONCILE_SOFT_CORRECTION,
+            )
+
         if interrupt_score < w.theta_backchannel_max and (
             has_affirmative
             or vis.head_nod_detected
@@ -218,10 +245,10 @@ class DecisionFusion:
         prosody: ProsodyFeatures,
         vis: VisualCueFeatures,
         eou_prob: float,
-        lower_text: str,
+        text: str,
         ts: int,
     ) -> TurnArbitrationDecision | None:
-        if not lower_text:
+        if not text:
             return None
         if vad.is_speech:
             return None
@@ -246,6 +273,15 @@ class DecisionFusion:
             interrupt_score=0.0,
             eot_score=eot_score,
         )
+
+        if _SOFT_CORRECTION_PATTERN.search(text) and eot_score < self.settings.eot_score.theta_commit:
+            return TurnArbitrationDecision(
+                timestamp_ms=ts,
+                classification=TurnClassification.SOFT_CORRECTION,
+                confidence=0.80,
+                signals=signals,
+                action_directive=ActionDirective.RECONCILE_SOFT_CORRECTION,
+            )
 
         if eot_score >= self.settings.eot_score.theta_commit:
             return TurnArbitrationDecision(
@@ -294,7 +330,6 @@ class DecisionFusion:
         logits = self._onnx_session.run(None, {input_name: features})[0][0]
         exp_logits = np.exp(logits - np.max(logits))
         probs = exp_logits / np.sum(exp_logits)
-        # Class index 2 corresponds to HARD_BARGE_IN in training/train_backchannel_classifier.py
         onnx_barge_prob = float(probs[2]) if probs.size > 2 else base_score
         alpha = self.settings.onnx_blend_weight
         return (1.0 - alpha) * base_score + alpha * onnx_barge_prob

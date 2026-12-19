@@ -5,12 +5,15 @@ from __future__ import annotations
 import importlib.util
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import structlog
 
 logger = structlog.get_logger(__name__)
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_FACE_LANDMARKER_TASK = PROJECT_ROOT / "training" / "artifacts" / "face_landmarker.task"
 HAS_MEDIAPIPE = importlib.util.find_spec("mediapipe") is not None
 
 
@@ -46,20 +49,47 @@ class VisualCuesExtractor:
     LEFT_IRIS_CENTER = 468
     RIGHT_IRIS_CENTER = 473
 
-    def __init__(self, fps: float = 2.0, history_len: int = 12) -> None:
+    def __init__(
+        self,
+        fps: float = 2.0,
+        history_len: int = 12,
+        landmarker_task_path: str | Path | None = None,
+    ) -> None:
         self.fps = max(0.5, fps)
         self._last_aperture: float | None = None
         self._last_ts_ms: int | None = None
         self._nose_y_history: deque[tuple[int, float]] = deque(maxlen=history_len)
         self._prev_gray_roi: np.ndarray | None = None
+        self._prev_upper_mean: float | None = None
+        self._roi_centroid_history: deque[tuple[int, float]] = deque(maxlen=history_len)
         self._face_mesh = None
+        self._landmarker = None
         self._backend = "roi_motion_fallback"
+
+        task_path = Path(landmarker_task_path) if landmarker_task_path is not None else DEFAULT_FACE_LANDMARKER_TASK
 
         if HAS_MEDIAPIPE:
             try:
                 import mediapipe as mp  # type: ignore[import-not-found]
 
-                if hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
+                if task_path.exists() and hasattr(mp, "tasks"):
+                    from mediapipe.tasks.python import BaseOptions  # type: ignore[import-not-found]
+                    from mediapipe.tasks.python.vision import (  # type: ignore[import-not-found]
+                        FaceLandmarker,
+                        FaceLandmarkerOptions,
+                        RunningMode,
+                    )
+
+                    opts = FaceLandmarkerOptions(
+                        base_options=BaseOptions(model_asset_path=str(task_path)),
+                        running_mode=RunningMode.IMAGE,
+                        num_faces=1,
+                        min_face_detection_confidence=0.4,
+                        min_face_presence_confidence=0.4,
+                    )
+                    self._landmarker = FaceLandmarker.create_from_options(opts)
+                    self._backend = "mediapipe_facelandmarker"
+                elif hasattr(mp, "solutions") and hasattr(mp.solutions, "face_mesh"):
                     self._face_mesh = mp.solutions.face_mesh.FaceMesh(
                         static_image_mode=False,
                         max_num_faces=1,
@@ -71,16 +101,33 @@ class VisualCuesExtractor:
             except Exception as exc:
                 logger.warning("mediapipe_init_failed_fallback", error=str(exc))
                 self._face_mesh = None
+                self._landmarker = None
 
     @property
     def backend(self) -> str:
         return self._backend
+
+    def close(self) -> None:
+        if self._landmarker is not None:
+            try:
+                self._landmarker.close()
+            except Exception:
+                pass
+            self._landmarker = None
+        if self._face_mesh is not None:
+            try:
+                self._face_mesh.close()
+            except Exception:
+                pass
+            self._face_mesh = None
 
     def reset(self) -> None:
         self._last_aperture = None
         self._last_ts_ms = None
         self._nose_y_history.clear()
         self._prev_gray_roi = None
+        self._prev_upper_mean = None
+        self._roi_centroid_history.clear()
 
     def extract_from_landmarks(
         self,
@@ -138,9 +185,23 @@ class VisualCuesExtractor:
         )
 
     def process_rgb_frame(self, rgb_array: np.ndarray, timestamp_ms: int) -> VisualCueFeatures:
-        """Processes an HxWx3 RGB frame using MediaPipe FaceMesh or lower-face ROI fallback."""
+        """Processes an HxWx3 RGB frame using MediaPipe FaceLandmarker/FaceMesh or ROI fallback."""
         if rgb_array.ndim != 3 or rgb_array.shape[2] != 3:
             raise ValueError(f"Expected HxWx3 RGB image, got {rgb_array.shape}")
+
+        if self._landmarker is not None:
+            import mediapipe as mp  # type: ignore[import-not-found]
+
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(rgb_array, dtype=np.uint8),
+            )
+            result = self._landmarker.detect(mp_image)
+            if result.face_landmarks:
+                pts = result.face_landmarks[0]
+                coords = np.array([[p.x, p.y, p.z] for p in pts], dtype=np.float32)
+                if coords.shape[0] >= 468:
+                    return self.extract_from_landmarks(coords, timestamp_ms)
 
         if self._face_mesh is not None:
             results = self._face_mesh.process(rgb_array)
@@ -149,7 +210,7 @@ class VisualCuesExtractor:
                 coords = np.array([[p.x, p.y, p.z] for p in pts], dtype=np.float32)
                 return self.extract_from_landmarks(coords, timestamp_ms)
 
-        # Lower-face ROI motion fallback when MediaPipe or face mesh is unavailable
+        # Lower-face ROI motion fallback with illumination-flicker subtraction & centroid nod heuristic
         h, w, _ = rgb_array.shape
         gray = (
             0.299 * rgb_array[:, :, 0]
@@ -157,9 +218,20 @@ class VisualCuesExtractor:
             + 0.114 * rgb_array[:, :, 2]
         ).astype(np.float32) / 255.0
 
+        upper_roi = gray[int(h * 0.10) : int(h * 0.35), int(w * 0.3) : int(w * 0.7)]
         mouth_roi = gray[int(h * 0.55) : int(h * 0.85), int(w * 0.3) : int(w * 0.7)]
+        upper_mean = float(np.mean(upper_roi)) if upper_roi.size else 0.0
+
+        # Vertical luminance centroid in upper face for coarse head-nod tracking
+        if upper_roi.size > 0:
+            row_energy = np.mean(upper_roi, axis=1)
+            ys = np.linspace(0.0, 1.0, upper_roi.shape[0], dtype=np.float32)
+            centroid_y = float(np.sum(row_energy * ys) / max(float(np.sum(row_energy)), 1e-5))
+            self._roi_centroid_history.append((timestamp_ms, centroid_y))
+
         if self._prev_gray_roi is None or self._prev_gray_roi.shape != mouth_roi.shape:
             self._prev_gray_roi = mouth_roi
+            self._prev_upper_mean = upper_mean
             return VisualCueFeatures(
                 lip_aperture_ratio=0.0,
                 lip_velocity=0.0,
@@ -170,18 +242,28 @@ class VisualCuesExtractor:
                 backend=self._backend,
             )
 
-        diff = float(np.mean(np.abs(mouth_roi - self._prev_gray_roi)))
+        ambient_shift = upper_mean - (self._prev_upper_mean or upper_mean)
+        compensated_mouth = np.clip(mouth_roi - ambient_shift, 0.0, 1.0)
+        diff = float(np.mean(np.abs(compensated_mouth - self._prev_gray_roi)))
         self._prev_gray_roi = mouth_roi
+        self._prev_upper_mean = upper_mean
         lip_velocity = float(np.clip(diff * 8.0, 0.0, 1.0))
         aperture = float(np.clip(diff * 5.0, 0.0, 1.0))
+
+        # Estimate coarse vertical nod from ROI centroid oscillation when MediaPipe is absent
+        nod_prob = 0.0
+        if len(self._roi_centroid_history) >= 4:
+            self._nose_y_history.extend(self._roi_centroid_history)
+            nod_prob = self._compute_nod_probability()
+            self._nose_y_history.clear()
 
         return VisualCueFeatures(
             lip_aperture_ratio=aperture,
             lip_velocity=lip_velocity,
             gaze_averted=False,
             gaze_aversion_prob=0.1,
-            head_nod_detected=False,
-            head_nod_prob=0.0,
+            head_nod_detected=nod_prob >= 0.55,
+            head_nod_prob=nod_prob,
             backend=self._backend,
         )
 

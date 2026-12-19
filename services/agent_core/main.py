@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
+import hmac
 import json
+import os
+import secrets
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -12,8 +16,9 @@ from typing import Any
 
 import numpy as np
 import structlog
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from prometheus_client import CONTENT_TYPE_LATEST, Gauge, Histogram, generate_latest
 
 from services.agent_core.arbitrator.decision_fusion import DecisionFusion
 from services.agent_core.arbitrator.eou_classifier import EOUClassifier
@@ -42,6 +47,13 @@ from services.agent_core.schemas import (
     TurnArbitrationDecision,
     TurnClassification,
 )
+from services.agent_core.security import (
+    is_development_env,
+    issue_session_token,
+    parse_allowed_origins,
+    validate_runtime_secrets,
+    verify_session_token,
+)
 from services.agent_core.synthesis.alignment_tracker import AlignmentTracker
 from services.agent_core.synthesis.kokoro_engine import KokoroEngine
 from services.agent_core.synthesis.prosodic_recovery import ProsodicRecoveryEngine
@@ -60,11 +72,17 @@ class CallingAgentSession:
         self,
         session_id: str,
         config: AgentConfig | None = None,
-        use_remote_llm: bool = False,
-        use_remote_redis: bool = False,
+        use_remote_llm: bool | None = None,
+        use_remote_redis: bool | None = None,
+        checkpoint_store: RedisCheckpointStore | None = None,
     ) -> None:
         self.session_id = session_id
         self.config = config or load_agent_config()
+
+        resolved_remote_llm = self.config.reasoning.use_remote_llm if use_remote_llm is None else use_remote_llm
+        resolved_remote_redis = (
+            self.config.memory.enable_remote_redis if use_remote_redis is None else use_remote_redis
+        )
 
         self.bus = EventBus()
         self.ring_buffer = AudioRingBuffer(
@@ -91,6 +109,7 @@ class CallingAgentSession:
             sample_rate_hz=self.config.runtime.sample_rate_hz,
             frame_duration_ms=self.config.runtime.frame_duration_ms,
             speech_threshold=self.config.arbitrator.speech_threshold,
+            stop_threshold=self.config.arbitrator.stop_threshold,
         )
         self.prosody = ProsodyAnalyzer(
             sample_rate_hz=self.config.runtime.sample_rate_hz,
@@ -101,7 +120,10 @@ class CallingAgentSession:
         self.fusion = DecisionFusion(settings=self.config.arbitrator, eou_classifier=self.eou)
 
         # Layer 3A Perception
-        self.asr = WhisperStreamingASR(sample_rate_hz=self.config.runtime.sample_rate_hz, load_model=False)
+        self.asr = WhisperStreamingASR(
+            sample_rate_hz=self.config.runtime.sample_rate_hz,
+            load_model=self.config.runtime.enable_live_asr_load,
+        )
         self.omni_encoder = OmniFrameEncoder(sample_rate_hz=self.config.runtime.sample_rate_hz)
 
         # Layer 4 Memory & Intent DAG
@@ -119,12 +141,12 @@ class CallingAgentSession:
         self.reconciler = IntentReconciler(
             reconciler_url=self.config.reasoning.reconciler_url,
             reconciler_model=self.config.reasoning.reconciler_model,
-            use_remote_llm=use_remote_llm,
+            use_remote_llm=resolved_remote_llm,
         )
-        self.checkpoint = RedisCheckpointStore(
+        self.checkpoint = checkpoint_store or RedisCheckpointStore(
             redis_url=self.config.memory.redis_url,
             ttl_sec=self.config.memory.checkpoint_ttl_sec,
-            enable_remote=use_remote_redis,
+            enable_remote=resolved_remote_redis,
         )
 
         # Layer 3B Reasoning
@@ -134,7 +156,7 @@ class CallingAgentSession:
             timeout_sec=self.config.reasoning.llm_timeout_sec,
             max_tokens=self.config.reasoning.max_tokens,
             temperature=self.config.reasoning.temperature,
-            use_remote=use_remote_llm,
+            use_remote=resolved_remote_llm,
         )
         self.prompt_assembler = PromptAssembler()
         self.speculative = SpeculativeManager(
@@ -147,7 +169,7 @@ class CallingAgentSession:
         # Layer 5 Synthesis
         self.tts = KokoroEngine(
             sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
-            load_pipeline=False,
+            load_pipeline=self.config.runtime.enable_live_tts_load,
         )
         self.alignment = AlignmentTracker(
             store=self.store,
@@ -156,6 +178,9 @@ class CallingAgentSession:
         )
         self.recovery = ProsodicRecoveryEngine()
 
+        self._turn_lock = asyncio.Lock()
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_confirmations: dict[str, dict[str, Any]] = {}
         self.agent_state: AgentSpeechState = AgentSpeechState.LISTENING
         self._turn_seq = 0
         self._active_turn_id: str | None = None
@@ -172,16 +197,63 @@ class CallingAgentSession:
         self.datachannel.attach()
         await self.bus.start()
         await self.checkpoint.connect()
+        await self.rehydrate_from_checkpoint()
         await self.webrtc.connect()
 
+    async def rehydrate_from_checkpoint(self) -> bool:
+        """Restores prior EpisodicIntentDAG across WS/ICE reconnects."""
+        persisted = await self.checkpoint.load_dag(self.session_id)
+        if persisted is not None and persisted.nodes:
+            self.dag.restore_snapshot(persisted)
+            return True
+        return False
+
     async def close(self) -> None:
+        for task in list(self._background_tasks):
+            if not task.done():
+                task.cancel()
+        if self._background_tasks:
+            await asyncio.gather(*self._background_tasks, return_exceptions=True)
+        self._background_tasks.clear()
         await self.cancel_active_response()
         await self.speculative.cancel_prefetch()
         await self.tools.cancel_all()
         await self.webrtc.disconnect()
         await self.checkpoint.close()
+        self.tts.close()
+        self.visual_cues.close()
         self.datachannel.detach()
         await self.bus.stop()
+
+    def submit_user_utterance(
+        self,
+        utterance: str,
+        timestamp_ms: int | None = None,
+        is_post_pause_continuation: bool = False,
+        stream_delay_ms: float = 20.0,
+    ) -> asyncio.Task[DualHorizonState]:
+        """Schedules user utterance handling on a supervised background task so WS never blocks."""
+        task = asyncio.create_task(
+            self.process_user_utterance(
+                utterance=utterance,
+                timestamp_ms=timestamp_ms,
+                is_post_pause_continuation=is_post_pause_continuation,
+                stream_delay_ms=stream_delay_ms,
+                background_tts=True,
+            ),
+            name=f"user-turn-{self._turn_seq + 1}",
+        )
+        self._background_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[DualHorizonState]) -> None:
+            self._background_tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.exception("background_user_turn_failed", error=str(exc))
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def cancel_active_response(self) -> None:
         self._active_cancel_event.set()
@@ -205,8 +277,18 @@ class CallingAgentSession:
         await self.speculative.cancel_prefetch()
         await self.tools.cancel_all()
 
-        played_ms = receipt.played_audio_ms if played_ms_override is None else played_ms_override
-        apply_jitter = played_ms_override is None
+        if played_ms_override is not None:
+            played_ms = played_ms_override
+            apply_jitter = False
+        elif self.alignment.has_client_ack and self.alignment.latest_client_ack_ms is not None:
+            played_ms = self.alignment.latest_client_ack_ms
+            apply_jitter = False
+        else:
+            played_ms = receipt.played_audio_ms
+            apply_jitter = True
+
+        self._partial_transcript_buf = ""
+        self.asr.reset()
         dh_state = await self.rollback.rollback_on_interrupt(
             played_audio_ms=played_ms,
             apply_jitter_compensation=apply_jitter,
@@ -280,7 +362,7 @@ class CallingAgentSession:
         if sampled is None:
             return None
         self.omni_encoder.append_video_frame(sampled)
-        cues = self.visual_cues.process_rgb_frame(rgb_array, ts)
+        cues = await asyncio.to_thread(self.visual_cues.process_rgb_frame, rgb_array, ts)
         self._latest_visual = cues
         return cues
 
@@ -293,85 +375,142 @@ class CallingAgentSession:
         background_tts: bool = False,
     ) -> DualHorizonState:
         """Executes end-to-end Intent DAG reconciliation, reasoning, and aligned TTS synthesis."""
-        ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
-        turn_t0 = time.perf_counter_ns()
+        async with self._turn_lock:
+            # Atomic D-02 guard: if an assistant turn is still active, roll it back cleanly first
+            if self.agent_state == AgentSpeechState.SPEAKING or (
+                self._active_generation_task is not None and not self._active_generation_task.done()
+            ):
+                await self.handle_hard_barge_in()
 
-        # Check 6-second prosodic recovery cache first ("sorry, go ahead")
-        recovered_text = self.recovery.attempt_recovery(self.store, utterance)
-        if recovered_text is not None:
+            ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
+            turn_t0 = time.perf_counter_ns()
+
+            # Check 6-second prosodic recovery cache first ("sorry, go ahead")
+            recovered_text = self.recovery.attempt_recovery(self.store, utterance)
+            if recovered_text is not None:
+                coro = self._synthesize_and_stream(
+                    reply_text=recovered_text,
+                    turn_t0_ns=turn_t0,
+                    dag_ms=0.0,
+                    ttft_ms=0.2,
+                    cache_hit=True,
+                    is_recovery=True,
+                    stream_delay_ms=stream_delay_ms,
+                )
+                if background_tts:
+                    await self.cancel_active_response()
+                    self.agent_state = AgentSpeechState.SPEAKING
+                    self._active_generation_task = asyncio.create_task(coro)
+                    return self.store.snapshot()
+                return await coro
+
+            # Reconcile Intent DAG (MERGE | SUPERSEDE | APPEND_QUEUE | NEW_INTENT)
+            reconcile_results = await self.reconciler.reconcile(
+                dag=self.dag,
+                previous_partial=self._pre_pause_partial if is_post_pause_continuation else "",
+                new_utterance=utterance,
+                timestamp_ms=ts,
+            )
+            self._pre_pause_partial = ""
+            self._partial_transcript_buf = ""
+            self.asr.reset()
+
+            dag_ms = sum(r.latency_ms for r in reconcile_results)
+            for res in reconcile_results:
+                for cancelled_id in res.cancelled_intent_ids:
+                    await self.tools.cancel_intent_tool(cancelled_id)
+
+            # Trigger active intent diagnostic tool if applicable (gate privileged side-effect tools)
+            for active_node in self.dag.active_intents():
+                action = active_node.entities.get("action")
+                if action in {"deploy"}:
+                    conf_token = secrets.token_urlsafe(16)
+                    self._pending_confirmations[active_node.intent_id] = {
+                        "tool_name": action,
+                        "entities": dict(active_node.entities),
+                        "confirmation_token": conf_token,
+                    }
+                    await self.bus.publish_immediate(
+                        Plane.CONTROL,
+                        "control.confirmation_required",
+                        {
+                            "event_type": "CONFIRMATION_REQUIRED",
+                            "intent_id": active_node.intent_id,
+                            "tool_name": action,
+                            "entities": active_node.entities,
+                            "confirmation_token": conf_token,
+                            "message": f"Approval required to execute '{action}' ({active_node.entities}).",
+                        },
+                    )
+                elif action in {"check_logs", "get_memory_stats", "notify_channel"}:
+                    rec = await self.tools.launch_for_intent(
+                        active_node.intent_id,
+                        action,
+                        active_node.entities,
+                    )
+                    if rec.task is not None:
+                        await rec.task
+
+            if self.config.runtime.execution_mode == "omni":
+                _ = self.omni_encoder.build_packet(self.session_id, transcript_hint=utterance)
+
+            dag_snapshot = self.dag.snapshot()
+            await self.bus.publish(Plane.DATA, "telemetry.intent_dag", dag_snapshot)
+            await self.checkpoint.save_dag(dag_snapshot)
+
+            self._turn_seq += 1
+            user_turn_id = f"user_{self._turn_seq:04d}"
+            self.store.add_user_turn(user_turn_id, utterance, timestamp_ms=ts)
+
+            cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
+                store=self.store,
+                dag=self.dag,
+                utterance=utterance,
+                tool_outputs=self.tools.all_results(),
+            )
+            reply_text = "".join(tokens).strip()
             coro = self._synthesize_and_stream(
-                reply_text=recovered_text,
+                reply_text=reply_text,
                 turn_t0_ns=turn_t0,
-                dag_ms=0.0,
-                ttft_ms=0.2,
-                cache_hit=True,
-                is_recovery=True,
+                dag_ms=dag_ms,
+                ttft_ms=ttft_ms,
+                cache_hit=cache_hit,
+                is_recovery=False,
                 stream_delay_ms=stream_delay_ms,
             )
             if background_tts:
                 await self.cancel_active_response()
+                self.agent_state = AgentSpeechState.SPEAKING
                 self._active_generation_task = asyncio.create_task(coro)
                 return self.store.snapshot()
             return await coro
 
-        # Reconcile Intent DAG (MERGE | SUPERSEDE | APPEND_QUEUE | NEW_INTENT)
-        reconcile_results = await self.reconciler.reconcile(
-            dag=self.dag,
-            previous_partial=self._pre_pause_partial if is_post_pause_continuation else "",
-            new_utterance=utterance,
-            timestamp_ms=ts,
+    async def confirm_tool_execution(
+        self,
+        intent_id: str,
+        approved: bool,
+        confirmation_token: str | None = None,
+    ) -> Any:
+        """Executes or discards a privileged tool only upon explicit out-of-band token approval."""
+        pending = self._pending_confirmations.get(intent_id)
+        if pending is None:
+            return None
+        if not approved:
+            self._pending_confirmations.pop(intent_id, None)
+            return "cancelled_by_user"
+        expected = str(pending.get("confirmation_token", ""))
+        if not confirmation_token or not hmac.compare_digest(expected, confirmation_token):
+            logger.warning("confirm_tool_invalid_token", intent_id=intent_id)
+            raise ValueError("Invalid or missing out-of-band confirmation_token")
+        self._pending_confirmations.pop(intent_id, None)
+        rec = await self.tools.launch_for_intent(
+            intent_id,
+            pending["tool_name"],
+            pending["entities"],
         )
-        self._pre_pause_partial = ""
-        self._partial_transcript_buf = ""
-        self.asr.reset()
-
-        dag_ms = sum(r.latency_ms for r in reconcile_results)
-        for res in reconcile_results:
-            for cancelled_id in res.cancelled_intent_ids:
-                await self.tools.cancel_intent_tool(cancelled_id)
-
-        # Trigger active intent diagnostic tool if applicable
-        for active_node in self.dag.active_intents():
-            action = active_node.entities.get("action")
-            if action in {"check_logs", "get_memory_stats", "deploy", "notify_channel"}:
-                rec = await self.tools.launch_for_intent(
-                    active_node.intent_id,
-                    action,
-                    active_node.entities,
-                )
-                if rec.task is not None:
-                    await rec.task
-
-        dag_snapshot = self.dag.snapshot()
-        await self.bus.publish(Plane.DATA, "telemetry.intent_dag", dag_snapshot)
-        await self.checkpoint.save_dag(dag_snapshot)
-
-        self._turn_seq += 1
-        user_turn_id = f"user_{self._turn_seq:04d}"
-        self.store.add_user_turn(user_turn_id, utterance, timestamp_ms=ts)
-
-        cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
-            store=self.store,
-            dag=self.dag,
-            utterance=utterance,
-            tool_outputs=self.tools.all_results(),
-        )
-        reply_text = "".join(tokens).strip()
-        coro = self._synthesize_and_stream(
-            reply_text=reply_text,
-            turn_t0_ns=turn_t0,
-            dag_ms=dag_ms,
-            ttft_ms=ttft_ms,
-            cache_hit=cache_hit,
-            is_recovery=False,
-            stream_delay_ms=stream_delay_ms,
-        )
-        if background_tts:
-            await self.cancel_active_response()
-            self.agent_state = AgentSpeechState.SPEAKING
-            self._active_generation_task = asyncio.create_task(coro)
-            return self.store.snapshot()
-        return await coro
+        if rec.task is not None:
+            return await rec.task
+        return rec.result
 
     async def _dispatch_decision(
         self,
@@ -380,6 +519,25 @@ class CallingAgentSession:
         arb_ms: float,
         asr_ms: float,
     ) -> None:
+        if decision.action_directive == ActionDirective.CONTINUE_AGENT_PLAYBACK:
+            self._partial_transcript_buf = ""
+            self.asr.reset()
+            return
+
+        if decision.action_directive == ActionDirective.RECONCILE_SOFT_CORRECTION:
+            correction = self._partial_transcript_buf.strip()
+            if correction:
+                await self.reconciler.reconcile(
+                    dag=self.dag,
+                    previous_partial=self._pre_pause_partial,
+                    new_utterance=correction,
+                    timestamp_ms=decision.timestamp_ms,
+                )
+                await self.bus.publish(Plane.DATA, "telemetry.intent_dag", self.dag.snapshot())
+                self._partial_transcript_buf = ""
+                self.asr.reset()
+            return
+
         if decision.action_directive == ActionDirective.FLUSH_AUDIO_AND_ROLLBACK:
             await self.handle_hard_barge_in()
             return
@@ -433,30 +591,28 @@ class CallingAgentSession:
         turn_id = f"turn_{self._turn_seq:04d}"
         self._active_turn_id = turn_id
         self._active_epoch = self.ring_buffer.begin_turn(turn_id)
+        self.alignment.reset_turn()
         self._active_cancel_event = asyncio.Event()
         self.agent_state = AgentSpeechState.SPEAKING
         self.store.begin_assistant_turn(turn_id)
 
         first_tts_ms: float | None = None
-        async for chunk in self.tts.synthesize_stream(reply_text):
-            if self._active_cancel_event.is_set():
-                break
-            if first_tts_ms is None:
-                first_tts_ms = chunk.ttfb_ms
-            self.store.append_speculative_tokens(chunk.word_alignments)
-            self.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=self._active_epoch)
-
-            if stream_delay_ms > 0:
-                await asyncio.sleep(stream_delay_ms / 1000.0)
-
-        # Drain ring buffer in 20ms playback frames unless cancelled by HARD_BARGE_IN
         frame_ms = self.config.runtime.frame_duration_ms
         pace_start = time.perf_counter()
         pace_step = 0
-        while not self._active_cancel_event.is_set() and self.ring_buffer.available_bytes > 0:
+
+        async def _drain_step() -> None:
+            nonlocal pace_step
             frame = self.ring_buffer.read_frame(frame_ms)
             if not frame:
-                break
+                return
+            is_last = self.ring_buffer.available_bytes == 0
+            await self.webrtc.send_outbound_pcm(
+                frame,
+                turn_id=turn_id,
+                epoch=self._active_epoch,
+                is_final=is_last,
+            )
             await self.alignment.update_played_ms(self.ring_buffer.played_audio_ms)
             if stream_delay_ms > 0:
                 pace_step += 1
@@ -464,6 +620,31 @@ class CallingAgentSession:
                 remaining = target_t - time.perf_counter()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
+
+        async for chunk in self.tts.synthesize_stream(reply_text):
+            if self._active_cancel_event.is_set():
+                break
+            if first_tts_ms is None:
+                first_tts_ms = chunk.ttfb_ms
+            self.store.append_speculative_tokens(chunk.word_alignments)
+
+            # B-05 Backpressure: drain buffered frames if chunk exceeds remaining ring-buffer space
+            while (
+                not self._active_cancel_event.is_set()
+                and len(chunk.pcm_s16le) > self.ring_buffer.free_bytes
+                and self.ring_buffer.available_bytes > 0
+            ):
+                await _drain_step()
+
+            if not self._active_cancel_event.is_set():
+                self.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=self._active_epoch)
+
+            if stream_delay_ms > 0 and self.ring_buffer.available_bytes > 0:
+                await _drain_step()
+
+        # Drain remaining ring buffer frames unless cancelled by HARD_BARGE_IN
+        while not self._active_cancel_event.is_set() and self.ring_buffer.available_bytes > 0:
+            await _drain_step()
 
         if self._active_cancel_event.is_set():
             return self.store.snapshot()
@@ -507,14 +688,37 @@ class CallingAgentSession:
 
 
 _SESSIONS: dict[str, CallingAgentSession] = {}
+_SHARED_CHECKPOINT: RedisCheckpointStore | None = None
+
+ACTIVE_SESSIONS_GAUGE = Gauge("fda_active_sessions", "Active full-duplex calling sessions")
+TURNAROUND_HIST = Histogram("fda_turnaround_ms", "End-to-end conversational turnaround ms")
+FLUSH_HIST = Histogram("fda_barge_in_flush_ms", "Audio ring-buffer flush duration ms")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _SHARED_CHECKPOINT
+    cfg = load_agent_config()
+    validate_runtime_secrets(
+        secret=cfg.transport.livekit_api_secret,
+        api_key=cfg.transport.livekit_api_key,
+        livekit_url=cfg.transport.livekit_url,
+        allowed_origins=parse_allowed_origins(),
+    )
+    _SHARED_CHECKPOINT = RedisCheckpointStore(
+        redis_url=cfg.memory.redis_url,
+        ttl_sec=cfg.memory.checkpoint_ttl_sec,
+        enable_remote=cfg.memory.enable_remote_redis,
+    )
+    await _SHARED_CHECKPOINT.connect()
     yield
     for sess in list(_SESSIONS.values()):
         await sess.close()
     _SESSIONS.clear()
+    if _SHARED_CHECKPOINT is not None:
+        await _SHARED_CHECKPOINT.close()
+        _SHARED_CHECKPOINT = None
+    ACTIVE_SESSIONS_GAUGE.set(0)
 
 
 app = FastAPI(
@@ -524,10 +728,10 @@ app = FastAPI(
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=parse_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -543,11 +747,51 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/metrics")
+async def metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+@app.post("/auth/token")
+async def issue_dev_token(session_id: str = Query(..., min_length=1)) -> dict[str, str]:
+    if not is_development_env():
+        raise HTTPException(
+            status_code=403,
+            detail="Development token issuance is strictly disabled outside ENV=development",
+        )
+    cfg = load_agent_config()
+    token = issue_session_token(session_id=session_id, secret=cfg.transport.livekit_api_secret, ttl_sec=900)
+    return {"token": token, "session_id": session_id}
+
+
 @app.websocket("/ws/call/{session_id}")
 async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None:
+    cfg = load_agent_config()
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+
+    try:
+        verify_session_token(
+            token=token,
+            secret=cfg.transport.livekit_api_secret,
+            expected_session_id=session_id,
+        )
+    except ValueError as exc:
+        logger.warning("ws_unauthorized_rejected", session_id=session_id, reason=str(exc))
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+
     await websocket.accept()
-    session = CallingAgentSession(session_id=session_id or str(uuid.uuid4()))
+    session = CallingAgentSession(
+        session_id=session_id or str(uuid.uuid4()),
+        config=cfg,
+        checkpoint_store=_SHARED_CHECKPOINT,
+    )
     _SESSIONS[session.session_id] = session
+    ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
 
     async def _send_text(msg: str) -> None:
         await websocket.send_text(msg)
@@ -562,53 +806,87 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
 
         while True:
             raw = await websocket.receive_text()
-            msg = json.loads(raw)
-            msg_type = msg.get("type")
+            try:
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError("WebSocket message must be a JSON object")
+                msg_type = msg.get("type")
 
-            if msg_type == "audio_frame":
-                pcm = base64.b64decode(msg["pcm_b64"])
-                await session.ingest_audio_frame(
-                    pcm,
-                    transcript_hint=msg.get("transcript_hint"),
-                    timestamp_ms=msg.get("timestamp_ms"),
+                if msg_type == "audio_frame":
+                    pcm = base64.b64decode(msg["pcm_b64"])
+                    await session.ingest_audio_frame(
+                        pcm,
+                        transcript_hint=msg.get("transcript_hint"),
+                        timestamp_ms=msg.get("timestamp_ms"),
+                    )
+                elif msg_type == "playback_ack":
+                    await session.alignment.on_client_playback_ack(float(msg.get("played_ms", 0.0)))
+                elif msg_type == "video_frame":
+                    import io
+                    from PIL import Image
+
+                    jpeg_bytes = base64.b64decode(msg["jpeg_b64"])
+                    rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
+                    await session.ingest_video_frame(
+                        rgb,
+                        timestamp_ms=msg.get("timestamp_ms"),
+                        speech_active=(session.agent_state == AgentSpeechState.SPEAKING),
+                    )
+                elif msg_type == "user_utterance":
+                    session.submit_user_utterance(
+                        utterance=str(msg.get("text", "")),
+                        is_post_pause_continuation=bool(msg.get("is_post_pause", False)),
+                        stream_delay_ms=float(msg.get("stream_delay_ms", 20.0)),
+                    )
+                elif msg_type == "confirm_tool":
+                    result = await session.confirm_tool_execution(
+                        intent_id=str(msg["intent_id"]),
+                        approved=bool(msg.get("approved", False)),
+                        confirmation_token=msg.get("confirmation_token"),
+                    )
+                    await websocket.send_text(
+                        json.dumps({"event_type": "TOOL_CONFIRMATION_RESULT", "result": result})
+                    )
+                elif msg_type == "simulate_backchannel":
+                    sr = session.config.runtime.sample_rate_hz
+                    t = np.arange(int(sr * 0.02), dtype=np.float32) / sr
+                    pcm = (np.sin(2 * np.pi * 170.0 * t) * 0.12 * 32767.0).astype(np.int16).tobytes()
+                    session.agent_state = AgentSpeechState.SPEAKING
+                    await session.ingest_audio_frame(pcm, transcript_hint=str(msg.get("text", "uh-huh")))
+                elif msg_type == "simulate_barge_in":
+                    target_played_ms = float(msg.get("played_ms", 1200.0))
+                    epoch = session.ring_buffer.begin_turn("turn_live_barge_in")
+                    session.store.begin_assistant_turn("turn_live_barge_in")
+                    async for chunk in session.tts.synthesize_stream(
+                        "I checked server alpha and its CPU utilization has been climbing steadily over the last ten minutes."
+                    ):
+                        session.store.append_speculative_tokens(chunk.word_alignments)
+                        session.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
+                    bytes_to_play = int(
+                        (target_played_ms / 1000.0)
+                        * session.ring_buffer.sample_rate_hz
+                        * session.ring_buffer.bytes_per_sample
+                    )
+                    session.ring_buffer.read_pcm(bytes_to_play)
+                    await session.alignment.update_played_ms(session.ring_buffer.played_audio_ms)
+                    receipt, _ = await session.handle_hard_barge_in()
+                    FLUSH_HIST.observe(receipt.flush_duration_ms)
+                elif msg_type == "ping":
+                    await websocket.send_text(json.dumps({"event_type": "PONG", "ts": int(time.time() * 1000)}))
+                else:
+                    await websocket.send_text(
+                        json.dumps({"event_type": "ERROR", "code": "UNKNOWN_TYPE", "detail": f"Unsupported type: {msg_type}"})
+                    )
+            except (json.JSONDecodeError, KeyError, ValueError, binascii.Error) as exc:
+                await websocket.send_text(
+                    json.dumps({"event_type": "ERROR", "code": "INVALID_PAYLOAD", "detail": str(exc)})
                 )
-            elif msg_type == "user_utterance":
-                await session.process_user_utterance(
-                    utterance=str(msg.get("text", "")),
-                    is_post_pause_continuation=bool(msg.get("is_post_pause", False)),
-                )
-            elif msg_type == "simulate_backchannel":
-                # Run genuine multimodal backchannel evaluation (short flat burst + affirmative token + nod)
-                sr = session.config.runtime.sample_rate_hz
-                t = np.arange(int(sr * 0.02), dtype=np.float32) / sr
-                pcm = (np.sin(2 * np.pi * 170.0 * t) * 0.12 * 32767.0).astype(np.int16).tobytes()
-                session.agent_state = AgentSpeechState.SPEAKING
-                await session.ingest_audio_frame(pcm, transcript_hint=str(msg.get("text", "uh-huh")))
-            elif msg_type == "simulate_barge_in":
-                # Stream real Kokoro PCM into the ring buffer, consume target_played_ms, then flush
-                target_played_ms = float(msg.get("played_ms", 1200.0))
-                epoch = session.ring_buffer.begin_turn("turn_live_barge_in")
-                session.store.begin_assistant_turn("turn_live_barge_in")
-                async for chunk in session.tts.synthesize_stream(
-                    "I checked server alpha and its CPU utilization has been climbing steadily over the last ten minutes."
-                ):
-                    session.store.append_speculative_tokens(chunk.word_alignments)
-                    session.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
-                bytes_to_play = int(
-                    (target_played_ms / 1000.0)
-                    * session.ring_buffer.sample_rate_hz
-                    * session.ring_buffer.bytes_per_sample
-                )
-                session.ring_buffer.read_pcm(bytes_to_play)
-                await session.alignment.update_played_ms(session.ring_buffer.played_audio_ms)
-                await session.handle_hard_barge_in()
-            elif msg_type == "ping":
-                await websocket.send_text(json.dumps({"event_type": "PONG", "ts": int(time.time() * 1000)}))
     except WebSocketDisconnect:
         logger.info("ws_client_disconnected", session_id=session.session_id)
     finally:
         session.datachannel.unregister_sink("ws_client")
         _SESSIONS.pop(session.session_id, None)
+        ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
         await session.close()
 
 

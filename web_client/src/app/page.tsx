@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo } from 'react';
-import { Activity, Cpu, ShieldAlert } from 'lucide-react';
+import React, { useMemo, useRef } from 'react';
+import { Activity, Cpu, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { CallControls } from '@/components/CallControls';
 import { IntentDAGVisualizer } from '@/components/IntentDAGVisualizer';
 import { LatencyMeter } from '@/components/LatencyMeter';
@@ -11,17 +11,53 @@ import { useWebRTCCall } from '@/hooks/useWebRTCCall';
 
 export default function FullDuplexAgentPage() {
   const sessionId = useMemo(() => 'sess_live_01', []);
-  const { telemetry, connect, disconnect, sendCommand, ingestDataChannelJson } =
-    useAgentTelemetry(sessionId);
+  const enqueueRef = useRef<(pcmB64: string, epoch: number) => void>(() => {});
+  const flushRef = useRef<(newEpoch?: number) => void>(() => {});
 
-  const { callState, videoRef, startCall, stopCall, toggleMic, toggleCam } = useWebRTCCall({
+  const {
+    telemetry,
+    connect,
+    disconnect,
+    sendCommand,
+    clearPendingConfirmation,
+    ingestDataChannelJson,
+  } = useAgentTelemetry(sessionId, {
+    onAudioChunk: (chunk) => enqueueRef.current(chunk.pcm_b64, chunk.epoch),
+    onBargeInFlush: (flush) => flushRef.current(flush.new_epoch),
+  });
+
+  const {
+    callState,
+    videoRef,
+    startCall,
+    stopCall,
+    toggleMic,
+    toggleCam,
+    enqueueAgentAudio,
+    flushPlayback,
+  } = useWebRTCCall({
     livekitUrl: process.env.NEXT_PUBLIC_LIVEKIT_URL,
     livekitToken: process.env.NEXT_PUBLIC_LIVEKIT_TOKEN,
     onDataChannelMessage: ingestDataChannelJson,
     onAudioFrame: (pcmB64, timestampMs) => {
       sendCommand({ type: 'audio_frame', pcm_b64: pcmB64, timestamp_ms: timestampMs });
     },
+    onVideoFrame: (jpegB64, width, height, timestampMs) => {
+      sendCommand({
+        type: 'video_frame',
+        jpeg_b64: jpegB64,
+        width,
+        height,
+        timestamp_ms: timestampMs,
+      });
+    },
+    onPlaybackAck: (playedMs) => {
+      sendCommand({ type: 'playback_ack', played_ms: playedMs });
+    },
   });
+
+  enqueueRef.current = enqueueAgentAudio;
+  flushRef.current = flushPlayback;
 
   const handlePausePivotScenario = () => {
     sendCommand({ type: 'user_utterance', text: 'Check server A', is_post_pause: false });
@@ -62,12 +98,51 @@ export default function FullDuplexAgentPage() {
       {telemetry.connectionError && (
         <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 font-mono text-xs text-amber-200">
           <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{telemetry.connectionError} — Ensure `uvicorn services.agent_core.main:app --port 8080` is running.</span>
+          <span>{telemetry.connectionError}</span>
+        </div>
+      )}
+
+      {telemetry.pendingConfirmation && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/50 bg-rose-950/30 px-4 py-3 font-mono text-xs text-rose-100">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-rose-400" />
+            <span>{telemetry.pendingConfirmation.message}</span>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                sendCommand({
+                  type: 'confirm_tool',
+                  intent_id: telemetry.pendingConfirmation?.intent_id,
+                  approved: true,
+                  confirmation_token: telemetry.pendingConfirmation?.confirmation_token,
+                });
+                clearPendingConfirmation();
+              }}
+              className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500"
+            >
+              Approve Execution
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                sendCommand({
+                  type: 'confirm_tool',
+                  intent_id: telemetry.pendingConfirmation?.intent_id,
+                  approved: false,
+                });
+                clearPendingConfirmation();
+              }}
+              className="rounded border border-zinc-700 bg-zinc-900 px-3 py-1 text-zinc-300 hover:bg-zinc-800"
+            >
+              Deny
+            </button>
+          </div>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Left Column: Call Stream + Controls + Turn Arbitrator */}
         <div className="lg:col-span-5 space-y-5">
           <CallControls
             callState={callState}
@@ -142,7 +217,6 @@ export default function FullDuplexAgentPage() {
           </section>
         </div>
 
-        {/* Right Column: Live Internal State Debugger */}
         <div className="lg:col-span-7 space-y-5">
           <LatencyMeter latency={telemetry.latency} lastFlush={telemetry.lastFlush} />
           <MemoryDiffViewer dualHorizon={telemetry.dualHorizon} />

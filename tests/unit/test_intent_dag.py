@@ -86,3 +86,72 @@ def test_dag_rejects_missing_dependency() -> None:
     dag = IntentDAGManager(session_id="sess_err")
     with pytest.raises(ValueError, match="does not exist"):
         dag.add_intent("notify QA", depends_on=["int_missing"])
+
+
+@pytest.mark.asyncio
+async def test_ellipsis_stacking_carryover_and_sliding_archive_cap() -> None:
+    dag = IntentDAGManager(session_id="sess_e2_e3", max_nodes=40)
+    reconciler = IntentReconciler(use_remote_llm=False)
+
+    # E-01: "...and also ..." must stay PENDING while primary remains ACTIVE
+    await reconciler.reconcile(dag, "", "Check node A latency")
+    await reconciler.reconcile(dag, "Check node A latency", "...and also pull the billing error logs.")
+    snap = dag.snapshot()
+    assert snap.nodes[0].status == IntentStatus.ACTIVE
+    assert snap.nodes[0].utterance_span == "Check node A latency"
+    assert snap.nodes[1].status == IntentStatus.PENDING
+    assert "billing error logs" in snap.nodes[1].utterance_span
+
+    # E-02: Bare weekday + "and don't forget to" carryover
+    dag2 = IntentDAGManager(session_id="sess_week")
+    await reconciler.reconcile(dag2, "", "Book it for Tuesday")
+    await reconciler.reconcile(dag2, "Book it for Tuesday", "actually make it Thursday, and don't forget to summarize memory")
+    s2 = dag2.snapshot()
+    assert s2.nodes[0].status == IntentStatus.SUPERSEDED
+    assert s2.nodes[0].entities["time_constraint"] == "Tuesday"
+    assert s2.nodes[1].status == IntentStatus.ACTIVE
+    assert s2.nodes[1].entities["time_constraint"] == "Thursday"
+    assert s2.nodes[2].status == IntentStatus.PENDING
+
+    # E-03: 100 turns stay bounded to max_nodes=40
+    for i in range(100):
+        n = dag.add_intent(f"Check node {i}")
+        dag.resolve_intent(n.intent_id)
+    assert len(dag.snapshot().nodes) <= 40
+
+
+@pytest.mark.asyncio
+async def test_slot_conflict_supersede_without_lexical_cue_words() -> None:
+    reconciler = IntentReconciler(use_remote_llm=False)
+
+    # Dropped "actually": Tuesday -> Thursday slot conflict
+    dag1 = IntentDAGManager(session_id="slot_time")
+    await reconciler.reconcile(dag1, "", "Book flight Tuesday", timestamp_ms=1000)
+    res1 = await reconciler.reconcile(dag1, "Book flight Tuesday", "make it Thursday", timestamp_ms=2500)
+    assert res1[0].operation == ReconciliationOp.SUPERSEDE
+    assert dag1.snapshot().nodes[0].status == IntentStatus.SUPERSEDED
+    assert dag1.snapshot().nodes[1].entities["time_constraint"] == "Thursday"
+    assert dag1.snapshot().nodes[1].entities["action"] == "book_flight"
+
+    # Dropped "actually": staging -> prod slot conflict
+    dag2 = IntentDAGManager(session_id="slot_env")
+    await reconciler.reconcile(dag2, "", "Deploy to staging", timestamp_ms=1000)
+    res2 = await reconciler.reconcile(dag2, "Deploy to staging", "um push to prod", timestamp_ms=2500)
+    assert res2[0].operation == ReconciliationOp.SUPERSEDE
+    assert dag2.snapshot().nodes[0].status == IntentStatus.SUPERSEDED
+    assert dag2.snapshot().nodes[1].entities["environment"] == "production"
+
+    # Dropped "wait": node_a -> node_b slot conflict
+    dag3 = IntentDAGManager(session_id="slot_node")
+    await reconciler.reconcile(dag3, "", "Check server A", timestamp_ms=1000)
+    res3 = await reconciler.reconcile(dag3, "Check server A", "check server B", timestamp_ms=2500)
+    assert res3[0].operation == ReconciliationOp.SUPERSEDE
+    assert dag3.snapshot().nodes[0].status == IntentStatus.SUPERSEDED
+    assert dag3.snapshot().nodes[1].entities["target_node"] == "node_b"
+
+    # Standalone fresh command with empty previous_partial MUST NOT erase prior queued work
+    dag4 = IntentDAGManager(session_id="standalone_new")
+    await reconciler.reconcile(dag4, "", "Check server A", timestamp_ms=1000)
+    res4 = await reconciler.reconcile(dag4, "", "Check server C", timestamp_ms=2000)
+    assert res4[0].operation == ReconciliationOp.NEW_INTENT
+    assert dag4.snapshot().nodes[0].status == IntentStatus.PENDING

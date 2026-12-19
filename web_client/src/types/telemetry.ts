@@ -1,12 +1,14 @@
 export type TurnClassification =
   | 'BACKCHANNEL'
   | 'THINKING_PAUSE'
+  | 'SOFT_CORRECTION'
   | 'HARD_BARGE_IN'
   | 'END_OF_TURN';
 
 export type ActionDirective =
   | 'CONTINUE_AGENT_PLAYBACK'
   | 'TRIGGER_SPECULATIVE_PREFETCH'
+  | 'RECONCILE_SOFT_CORRECTION'
   | 'FLUSH_AUDIO_AND_ROLLBACK'
   | 'PROMOTE_SPECULATIVE_STREAM';
 
@@ -110,9 +112,37 @@ export interface BargeInFlushEvent {
   new_epoch: number;
 }
 
+export interface AgentAudioChunkEvent {
+  event_type: 'AGENT_AUDIO_CHUNK';
+  session_id: string;
+  turn_id: string;
+  epoch: number;
+  sample_rate_hz: number;
+  pcm_b64: string;
+  is_final: boolean;
+}
+
+export interface ConfirmationRequiredEvent {
+  event_type: 'CONFIRMATION_REQUIRED';
+  intent_id: string;
+  tool_name: string;
+  entities: Record<string, unknown>;
+  confirmation_token: string;
+  message: string;
+}
+
+export interface AgentErrorEvent {
+  event_type: 'ERROR';
+  code: string;
+  detail: string;
+}
+
 export type AgentTelemetryPayload =
   | TurnArbitrationDecision
   | DualHorizonState
   | EpisodicIntentDAG
   | LatencyTelemetry
-  | BargeInFlushEvent;
+  | BargeInFlushEvent
+  | AgentAudioChunkEvent
+  | ConfirmationRequiredEvent
+  | AgentErrorEvent;
