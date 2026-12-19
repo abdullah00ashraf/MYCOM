@@ -1,0 +1,110 @@
+{
+  "audit_timestamp": "2026-12-19T18:30:00+05:30",
+  "hardware": {
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "cores": 10,
+    "logical_processors": 12,
+    "ram_gb": 15.7,
+    "cuda_available": false,
+    "torch_version": "2.12.0+cpu",
+    "onnxruntime_version": "1.24.4",
+    "git_sha": "UNTRACKED_NO_GIT"
+  },
+  "blocked_benchmarks": {
+    "willow_inference_asr_wer_zer": {
+      "status": "BLOCKED_ENV",
+      "missing": ["faster_whisper", "kokoro", "cuda_gpu", "livekit_sfu"],
+      "setup_command": "pip install -e \".[ml,rtc]\" && docker compose -f infra/docker-compose.yml -f infra/docker-compose.gpu.yml --profile llm up"
+    },
+    "full_duplex_bench_v1_v2_v3_indic": {
+      "status": "BLOCKED_ENV",
+      "missing": ["nvidia/parakeet-tdt-0.6b-v2", "candor_audio", "fdb_v2_examiner", "livekit_sfu"],
+      "setup_command": "pip install -e \".[ml,rtc]\" && python -m training.download_datasets --pull-hf-hub"
+    },
+    "turnbench_v2_official": {
+      "status": "BLOCKED_ENV",
+      "missing": ["turnbench_v2_corpus", "silero_vad_v5.onnx"]
+    },
+    "servicenow_eva": {
+      "status": "BLOCKED_ENV",
+      "missing": ["eva_harness", "live_vllm_and_livekit"]
+    },
+    "deepeval_voice_and_voicebench": {
+      "status": "BLOCKED_ENV",
+      "missing": ["deepeval", "voicebench_dataset", "llm_judge"]
+    }
+  },
+  "measured_probes": {
+    "pytest_suite": {
+      "passed": 20,
+      "failed": 0,
+      "duration_sec": 2.12
+    },
+    "onnx_arbitrator_export": {
+      "param_count": 43204,
+      "val_accuracy": 1.0,
+      "val_loss": 0.0,
+      "max_abs_diff_vs_pytorch": 2e-6,
+      "p50_inference_ms": 0.0212,
+      "p95_inference_ms": 0.0483
+    },
+    "phase_b_flush_saturation": {
+      "trials": 200,
+      "p50_ms": 0.0009,
+      "p95_ms": 0.0014,
+      "p99_ms": 0.0036,
+      "max_ms": 0.0047,
+      "wire_transmission_active": false
+    },
+    "phase_c_acoustic_edge_cases": {
+      "vad_backend_active": "spectral_band_dsp",
+      "substring_bug_looking_matches_ok_backchannel": false,
+      "substring_bug_awaiting_matches_wait_barge_in": true,
+      "cough_burst_max_vad_prob": 1.0,
+      "clipped_mic_max_vad_prob": 1.0,
+      "clipped_mic_max_rel_energy": 113.51,
+      "snr_5db_speech_hit_rate": 1.0,
+      "snr_10db_speech_hit_rate": 1.0,
+      "snr_15db_speech_hit_rate": 1.0
+    },
+    "phase_d_concurrency_race": {
+      "concurrent_utterance_recorded_interruption_marker": false,
+      "concurrent_utterance_preserved_partial_turn1": false,
+      "race_lost_turn1_from_committed_history": true
+    },
+    "phase_e_intent_dag_stress": {
+      "e1_tuesday_superseded": true,
+      "e1_thursday_active": true,
+      "e1_time_entities_extracted": {
+        "int_01": { "action": "book_flight" },
+        "int_02": {}
+      },
+      "e2_nodes": [
+        ["int_01", "PENDING", "Check node A latency"],
+        ["int_02", "ACTIVE", "pull the billing error logs"]
+      ],
+      "e3_carryover_preserved_as_pending": false,
+      "e4_unbounded_dag_nodes_after_500_turns": 500
+    },
+    "phase_f_security_resilience": {
+      "active_injection_in_system_prompt": true,
+      "auto_deployed_from_spoken_injection": true,
+      "pii_persisted_unredacted_in_dag": true,
+      "vad_speech_hits_clean": 30,
+      "vad_speech_hits_5pct_packet_loss": 27
+    },
+    "causal_turnbench_synthetic_pcm": {
+      "eot_auc": 1.0,
+      "eot_balanced_acc_at_0_62": 1.0,
+      "int_auc": 1.0,
+      "int_balanced_acc_at_0_72": 1.0,
+      "probs_eot": [0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.957, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129, 0.129],
+      "probs_int": [0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.93, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633, 0.4633]
+    },
+    "cpu_realtime_multiples": {
+      "formant_tts_realtime_multiple": 1151.9,
+      "concurrent_10x_1s_vad_prosody_wall_sec": 0.1251,
+      "concurrent_10x_realtime_multiple": 79.92
+    }
+  }
+}

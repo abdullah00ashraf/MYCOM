@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Weights, Checkpoints & Large Datasets (>100MB GitHub guard)
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.gguf
+*.onnx
+*.parquet
+*.db
+*.sqlite
+training/artifacts/
+datasets/
+
+# Node / Next.js
+web_client/node_modules/
+web_client/.next/
+web_client/out/
+npm-debug.log*
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/

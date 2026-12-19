@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vllm-primary
+  labels:
+    app: full-duplex-agent
+    component: vllm-primary
+spec:
+  serviceName: vllm-primary
+  replicas: 1
+  selector:
+    matchLabels:
+      app: full-duplex-agent
+      component: vllm-primary
+  template:
+    metadata:
+      labels:
+        app: full-duplex-agent
+        component: vllm-primary
+    spec:
+      containers:
+        - name: vllm-primary
+          image: full-duplex-agent/vllm:latest
+          ports:
+            - containerPort: 8000
+              name: openai-api
+          env:
+            - name: MODEL_NAME
+              value: "Qwen/Qwen2.5-14B-Instruct-AWQ"
+            - name: VLLM_PORT
+              value: "8000"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: "48Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /root/.cache/huggingface
+  volumeClaimTemplates:
+    - metadata:
+        name: hf-cache
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm-primary
+spec:
+  selector:
+    app: full-duplex-agent
+    component: vllm-primary
+  ports:
+    - port: 8000
+      targetPort: 8000
+      name: openai-api

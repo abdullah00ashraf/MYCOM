@@ -1,0 +1,64 @@
+{
+  "timestamp_utc": "2026-12-19T12:53:55Z",
+  "all_gates_passed": true,
+  "gates": {
+    "L_stop_p95_le_150ms": true,
+    "FIRR_ge_90pct": true,
+    "RAA_ge_96pct": true,
+    "MCRS_ge_88pct": true,
+    "E2E_turnaround_p95_le_300ms": true,
+    "recovery_6s_ttl_passed": true
+  },
+  "frantic_caller": {
+    "total_backchannel_noise_events": 12,
+    "true_backchannels_bypassed": 12,
+    "firr_pct": 100.0,
+    "barge_in_stop_latencies_ms": [
+      0.5469,
+      0.2892,
+      0.277,
+      0.3538,
+      0.262,
+      0.2375,
+      0.3867,
+      0.3133,
+      0.5309,
+      0.3402,
+      0.2694,
+      0.3566,
+      0.2645,
+      0.323,
+      0.2291,
+      0.1914,
+      0.2141,
+      0.1613,
+      0.3799,
+      0.2449,
+      0.1682,
+      0.2054,
+      0.3528,
+      0.242,
+      0.2141
+    ],
+    "stop_p50_ms": 0.2694,
+    "stop_p95_ms": 0.5021,
+    "multi_context_trials": 5,
+    "multi_context_passed": 5,
+    "mcrs_pct": 100.0,
+    "recovery_passed": true
+  },
+  "rollback_accuracy": {
+    "num_trials": 60,
+    "exact_matches": 60,
+    "within_one_word_matches": 60,
+    "raa_exact_pct": 100.0,
+    "raa_within_one_pct": 100.0,
+    "mean_flush_ms": 0.0029
+  },
+  "turnaround_latency": {
+    "trials": 15,
+    "speculative_cache_hits": 15,
+    "turnaround_p50_ms": 134.785,
+    "turnaround_p95_ms": 146.178
+  }
+}

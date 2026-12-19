@@ -1,0 +1,9 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  .telemetry-panel {
+    @apply rounded-xl border border-zinc-800/80 bg-[#101216]/90 backdrop-blur-md shadow-xl;
+  }
+}

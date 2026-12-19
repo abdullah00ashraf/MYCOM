@@ -1,0 +1,275 @@
+{
+  "audit_timestamp": "2026-12-19T18:30:00+05:30",
+  "target_repo": "c:\\Producttolaunch\\MYCOM",
+  "git_sha": "UNTRACKED_NO_GIT",
+  "verdict": "FAIL",
+  "hardware_profile": {
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U (10C/12T)",
+    "ram_gb": 15.7,
+    "gpu": "Intel(R) Iris(R) Xe Graphics (CUDA unavailable)",
+    "python": "3.11.9",
+    "torch": "2.12.0+cpu"
+  },
+  "release_gates": {
+    "1_e2e_latency_p50_le_250ms_p95_le_350ms": "BLOCKED_ENV_LIVE_LLM_ASR_TTS",
+    "2_barge_in_flush_p99_le_20ms": "PARTIAL_RING_BUFFER_PASS_WIRE_FAIL",
+    "3_word_timestamp_rollback_100pct_exact": "FAIL_HEURISTIC_ALIGNMENT_AND_RACE",
+    "4_backchannel_false_interrupt_le_5pct": "BLOCKED_ENV_REAL_FDB_TURN_AUDIO",
+    "5_turnbench_v2_causal_auc_ge_0_85": "BLOCKED_ENV_EXTERNAL_DATASET",
+    "6_pause_reconciliation_ge_92pct": "FAIL_STACKING_AND_CARRYOVER_BUGS",
+    "7_eva_pass3_consistency_ge_85pct": "BLOCKED_ENV_EVA_HARNESS",
+    "8_zero_p0_defects": "FAIL"
+  },
+  "severity_counts": {
+    "P0": 5,
+    "P1": 14,
+    "P2": 6,
+    "P3": 2
+  },
+  "findings": [
+    {
+      "id": "A-01",
+      "phase": "A",
+      "severity": "P1",
+      "title": "Core ML/RTC packages missing (BLOCKED_ENV) and model loading hardcoded disabled",
+      "files": [
+        "services/agent_core/main.py:55-56",
+        "services/agent_core/main.py:113",
+        "services/agent_core/main.py:151",
+        "config/turn_arbitrator_thresholds.yaml:4"
+      ]
+    },
+    {
+      "id": "A-02",
+      "phase": "A",
+      "severity": "P1",
+      "title": "OmniFrameEncoder build_packet() never called in reasoning loop",
+      "files": [
+        "services/agent_core/perception/omni_encoder.py:21-50",
+        "services/agent_core/main.py:114,282,315"
+      ]
+    },
+    {
+      "id": "A-03",
+      "phase": "A",
+      "severity": "P2",
+      "title": "Prometheus /metrics endpoint unimplemented despite dependency and config flag",
+      "files": [
+        "pyproject.toml:25",
+        "config/default.yaml:38",
+        "services/agent_core/main.py:534-543"
+      ]
+    },
+    {
+      "id": "A-04",
+      "phase": "A",
+      "severity": "P3",
+      "title": "Workspace not initialized as a git repository",
+      "files": ["."]
+    },
+    {
+      "id": "A-05",
+      "phase": "A",
+      "severity": "P3",
+      "title": "frantic_caller_simulator bypasses VAD/Prosody/ASR with synthetic feature structs",
+      "files": ["benchmarks/frantic_caller_simulator.py:67-105"]
+    },
+    {
+      "id": "B-01",
+      "phase": "B",
+      "severity": "P0",
+      "title": "Outbound PCM frames popped from AudioRingBuffer are discarded instead of transmitted on WebRTC/WS wire",
+      "files": [
+        "services/agent_core/main.py:452-466",
+        "services/agent_core/transport/webrtc_session.py:53,67-84"
+      ]
+    },
+    {
+      "id": "B-02",
+      "phase": "B",
+      "severity": "P0",
+      "title": "WebSocket receive loop blocks on inline process_user_utterance during TTS playback",
+      "files": ["services/agent_core/main.py:556-572"]
+    },
+    {
+      "id": "B-03",
+      "phase": "B",
+      "severity": "P1",
+      "title": "Web client loops local mic to speaker via ScriptProcessorNode and omits outbound TTS playback/video upload",
+      "files": ["web_client/src/hooks/useWebRTCCall.ts:116-140"]
+    },
+    {
+      "id": "B-04",
+      "phase": "B",
+      "severity": "P1",
+      "title": "Synchronous MediaPipe/Whisper/Kokoro inference called directly inside async coroutines",
+      "files": [
+        "services/agent_core/arbitrator/visual_cues.py:145-149",
+        "services/agent_core/perception/whisper_streaming.py:92-99",
+        "services/agent_core/synthesis/kokoro_engine.py:99-105"
+      ]
+    },
+    {
+      "id": "B-05",
+      "phase": "B",
+      "severity": "P2",
+      "title": "AudioRingBuffer.write_pcm silently truncates on overflow without backpressure",
+      "files": ["services/agent_core/transport/audio_ring_buffer.py:124-137"]
+    },
+    {
+      "id": "C-01",
+      "phase": "C",
+      "severity": "P1",
+      "title": "Missing SOFT_CORRECTION state and naive substring token matching causes false HARD_BARGE_IN on 'awaiting'",
+      "files": [
+        "services/agent_core/schemas.py:19-24",
+        "services/agent_core/arbitrator/decision_fusion.py:153-154"
+      ]
+    },
+    {
+      "id": "C-02",
+      "phase": "C",
+      "severity": "P1",
+      "title": "Stale _partial_transcript_buf re-triggers arbitration across subsequent silent frames",
+      "files": [
+        "services/agent_core/main.py:276-306",
+        "services/agent_core/arbitrator/decision_fusion.py:156"
+      ]
+    },
+    {
+      "id": "C-03",
+      "phase": "C",
+      "severity": "P1",
+      "title": "DSP VAD fallback classifies 240ms cough burst at vad_prob=1.0 and lacks Silero ONNX model",
+      "files": [
+        "services/agent_core/arbitrator/vad_engine.py:102-133",
+        "config/turn_arbitrator_thresholds.yaml:4"
+      ]
+    },
+    {
+      "id": "C-04",
+      "phase": "C",
+      "severity": "P2",
+      "title": "ROI visual fallback disables head nod detection and gaze aversion tracking",
+      "files": ["services/agent_core/arbitrator/visual_cues.py:152-177"]
+    },
+    {
+      "id": "C-05",
+      "phase": "C",
+      "severity": "P2",
+      "title": "EOUClassifier loads optional ONNX session but never executes it in score_utterance",
+      "files": ["services/agent_core/arbitrator/eou_classifier.py:48-109"]
+    },
+    {
+      "id": "D-01",
+      "phase": "D",
+      "severity": "P0",
+      "title": "RoE-1 Critical Reality Defect: TTS word alignment relies on character-count heuristic instead of phoneme timestamps",
+      "files": [
+        "services/agent_core/synthesis/kokoro_engine.py:114-166",
+        "services/agent_core/synthesis/chatterbox_engine.py:20-39"
+      ]
+    },
+    {
+      "id": "D-02",
+      "phase": "D",
+      "severity": "P0",
+      "title": "Concurrent user_utterance race cancels active TTS turn without rollback or [INTERRUPTED_BY_USER] marker",
+      "files": [
+        "services/agent_core/main.py:290-375",
+        "services/agent_core/memory/dual_horizon_store.py:64-72"
+      ]
+    },
+    {
+      "id": "D-03",
+      "phase": "D",
+      "severity": "P1",
+      "title": "Playback watermark uses server read cadence rather than client WebRTC playback ACK",
+      "files": [
+        "services/agent_core/main.py:456-459",
+        "services/agent_core/synthesis/alignment_tracker.py:36-41"
+      ]
+    },
+    {
+      "id": "E-01",
+      "phase": "E",
+      "severity": "P1",
+      "title": "Post-pause '...and also' continuation promotes secondary intent over active primary intent",
+      "files": ["services/agent_core/memory/intent_reconciler.py:274-299"]
+    },
+    {
+      "id": "E-02",
+      "phase": "E",
+      "severity": "P1",
+      "title": "Carryover ('and don't forget to...') lost and bare weekdays ('Tuesday'/'Thursday') not extracted",
+      "files": ["services/agent_core/memory/intent_reconciler.py:36-39,78-84"]
+    },
+    {
+      "id": "E-03",
+      "phase": "E",
+      "severity": "P1",
+      "title": "Unbounded IntentDAGManager node growth across long calls bloats system prompt",
+      "files": [
+        "services/agent_core/memory/intent_dag.py:16-18,162-177",
+        "services/agent_core/reasoning/prompt_assembler.py:23-45"
+      ]
+    },
+    {
+      "id": "E-04",
+      "phase": "E",
+      "severity": "P2",
+      "title": "IntentDAGManager lacks concurrency lock during asynchronous prefetch and turn reconciliation",
+      "files": ["services/agent_core/memory/intent_dag.py:12-18"]
+    },
+    {
+      "id": "F-01",
+      "phase": "F",
+      "severity": "P0",
+      "title": "Unauthenticated WebSocket endpoint, plaintext ws:// defaults, wildcard CORS, and hardcoded devkey defaults",
+      "files": [
+        "services/agent_core/main.py:525-531,546-550",
+        "services/agent_core/config.py:35-36",
+        "infra/livekit.yaml:21"
+      ]
+    },
+    {
+      "id": "F-02",
+      "phase": "F",
+      "severity": "P1",
+      "title": "Spoken prompt injection interpolated into system role and auto-executes privileged deploy tool",
+      "files": [
+        "services/agent_core/reasoning/prompt_assembler.py:23-51",
+        "services/agent_core/main.py:330-338",
+        "services/agent_core/reasoning/tool_executor.py:49-51"
+      ]
+    },
+    {
+      "id": "F-03",
+      "phase": "F",
+      "severity": "P1",
+      "title": "Unredacted PII persisted in RedisCheckpointStore and DualHorizonStore",
+      "files": [
+        "services/agent_core/memory/redis_checkpoint.py:55-76",
+        "services/agent_core/memory/dual_horizon_store.py:42-48"
+      ]
+    },
+    {
+      "id": "F-04",
+      "phase": "F",
+      "severity": "P1",
+      "title": "Missing LiveKit ICE restart hooks, WS auto-rehydration, and audio packet loss concealment",
+      "files": [
+        "services/agent_core/transport/webrtc_session.py:65-95",
+        "web_client/src/hooks/useAgentTelemetry.ts:75-100",
+        "services/agent_core/arbitrator/vad_engine.py:135-150"
+      ]
+    },
+    {
+      "id": "F-05",
+      "phase": "F",
+      "severity": "P2",
+      "title": "Malformed WebSocket JSON payload crashes connection without structured error frame",
+      "files": ["services/agent_core/main.py:556-560"]
+    }
+  ]
+}

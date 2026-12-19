@@ -1,0 +1,9 @@
+FROM vllm/vllm-openai:v0.7.3
+
+ENV MODEL_NAME="Qwen/Qwen2.5-14B-Instruct-AWQ" \
+    VLLM_PORT="8000"
+
+EXPOSE 8000 8001
+
+ENTRYPOINT ["/bin/sh", "-c"]
+CMD ["python3 -m vllm.entrypoints.openai.api_server --model \"$MODEL_NAME\" --port \"$VLLM_PORT\" --enable-prefix-caching --enable-chunked-prefill --gpu-memory-utilization 0.88"]

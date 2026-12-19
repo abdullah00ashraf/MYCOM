@@ -1,0 +1,59 @@
+# Tuned Multimodal Turn Arbitrator Weights & Thresholds
+
+vad:
+  engine: "silero_v5_onnx"
+  model_path: "training/artifacts/silero_vad_v5.onnx"
+  speech_threshold: 0.50
+  min_silence_ms: 250
+  window_size_samples: 320 # 20ms at 16kHz
+
+interrupt_score:
+  # I(t) = w1*P_vad + w2*sigmoid((d - tau_bc)/kappa) + w3*E_rel + w4*V_lip - w5*P_nod
+  w1_vad: 0.35
+  w2_duration: 0.25
+  w3_energy: 0.20
+  w4_lip_motion: 0.20
+  w5_nod_suppression: 0.18
+  tau_bc_ms: 380.0
+  kappa_ms: 65.0
+  energy_ratio_cap: 4.0
+  theta_backchannel_max: 0.52
+  theta_hard_barge_in: 0.72
+
+eot_score:
+  # EOT(t) = alpha*P_eou + beta*P_falling_pitch + gamma*(1 - P_gaze_averted)
+  alpha_eou: 0.55
+  beta_falling_pitch: 0.25
+  gamma_gaze_engaged: 0.20
+  theta_commit: 0.62
+  min_pause_eval_ms: 250.0
+
+lexicons:
+  backchannel_affirmations:
+    - "uh-huh"
+    - "uh huh"
+    - "mm-hmm"
+    - "mm hmm"
+    - "yeah"
+    - "yep"
+    - "right"
+    - "okay"
+    - "ok"
+    - "sure"
+    - "got it"
+    - "i see"
+  imperative_stops:
+    - "wait"
+    - "stop"
+    - "hold on"
+    - "actually"
+    - "cancel"
+    - "never mind"
+    - "scratch that"
+    - "pause"
+    - "excuse me"
+
+onnx_classifier:
+  enabled: false
+  model_path: "training/artifacts/backchannel_arbitrator_int8.onnx"
+  blend_weight: 0.35

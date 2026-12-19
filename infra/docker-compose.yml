@@ -1,0 +1,89 @@
+services:
+  livekit:
+    image: livekit/livekit-server:v1.8.0
+    command: --config /etc/livekit.yaml
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  vllm-primary:
+    build:
+      context: ..
+      dockerfile: infra/dockerfiles/Dockerfile.vllm
+    environment:
+      MODEL_NAME: ${VLLM_PRIMARY_MODEL:-Qwen/Qwen2.5-14B-Instruct-AWQ}
+      VLLM_PORT: "8000"
+      ENABLE_PREFIX_CACHING: "true"
+      ENABLE_CHUNKED_PREFILL: "true"
+    ports:
+      - "8000:8000"
+    profiles: ["llm"]
+    restart: unless-stopped
+
+  vllm-reconciler:
+    build:
+      context: ..
+      dockerfile: infra/dockerfiles/Dockerfile.vllm
+    environment:
+      MODEL_NAME: ${VLLM_RECONCILER_MODEL:-Qwen/Qwen2.5-3B-Instruct}
+      VLLM_PORT: "8001"
+      ENABLE_PREFIX_CACHING: "true"
+      ENABLE_CHUNKED_PREFILL: "true"
+    ports:
+      - "8001:8001"
+    profiles: ["llm"]
+    restart: unless-stopped
+
+  agent-worker:
+    build:
+      context: ..
+      dockerfile: infra/dockerfiles/Dockerfile.agent
+    env_file:
+      - ../.env.example
+    environment:
+      LIVEKIT_URL: ws://livekit:7880
+      REDIS_URL: redis://redis:6379/0
+      VLLM_PRIMARY_URL: ${VLLM_PRIMARY_URL:-http://vllm-primary:8000/v1}
+      VLLM_RECONCILER_URL: ${VLLM_RECONCILER_URL:-http://vllm-reconciler:8001/v1}
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    restart: unless-stopped
+
+  web-client:
+    build:
+      context: ..
+      dockerfile: infra/dockerfiles/Dockerfile.web
+    environment:
+      NEXT_PUBLIC_AGENT_WS_URL: ws://localhost:8080
+      NEXT_PUBLIC_LIVEKIT_URL: ws://localhost:7880
+    ports:
+      - "3000:3000"
+    depends_on:
+      - agent-worker
+    restart: unless-stopped
+
+volumes:
+  redis_data:

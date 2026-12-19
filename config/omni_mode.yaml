@@ -1,0 +1,25 @@
+# Omni Mode Configuration: Native Multimodal Audio+Video End-to-End Core
+
+mode: "omni"
+
+omni_core:
+  primary_model: "Qwen/Qwen2.5-Omni-7B"
+  alternative_model: "openbmb/MiniCPM-o-2_6"
+  endpoint_url: "http://vllm-primary:8000/v1"
+  quantization: "int8"
+  audio_input_sample_rate_hz: 16000
+  audio_output_sample_rate_hz: 24000
+  video_max_frames_per_turn: 8
+  jpeg_quality: 80
+  stream_audio_tokens: true
+  enable_prefix_caching: true
+
+intent_reconciler:
+  reconciler_url: "http://vllm-reconciler:8001/v1"
+  reconciler_model: "Qwen/Qwen2.5-3B-Instruct"
+  max_latency_ms: 25.0
+
+synthesis:
+  fallback_tts_engine: "kokoro"
+  alignment_mode: "native_token_duration"
+  sample_rate_hz: 24000
