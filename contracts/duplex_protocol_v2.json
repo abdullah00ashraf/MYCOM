@@ -1,0 +1,189 @@
+{
+  "contract_version": "2.0.0",
+  "protocol_query_param": "protocol=v2",
+  "server_envelopes": [
+    "bot.state_changed",
+    "transcript.word_stream",
+    "transcript.rollback_applied",
+    "intent.dag_snapshot",
+    "control.confirmation_required",
+    "control.barge_in_flush",
+    "telemetry.metrics_tick",
+    "audio.tts_chunk",
+    "control.error"
+  ],
+  "client_envelopes": [
+    "audio.pcm_chunk",
+    "video.keyframe",
+    "audio.playback_ack",
+    "control.confirm_tool_execution",
+    "control.bot_config_update",
+    "control.call_lifecycle",
+    "control.user_utterance"
+  ],
+  "enums": {
+    "bot_states": [
+      "IDLE",
+      "CONNECTING",
+      "GREETING",
+      "LISTENING",
+      "THINKING",
+      "SPEAKING",
+      "BACKCHANNEL_ACK",
+      "RECOVERING_BARGE_IN",
+      "AWAITING_CONFIRMATION",
+      "WRAPPING_UP"
+    ],
+    "speaker_roles": ["user", "bot"],
+    "word_statuses": ["speculative", "spoken", "rolled_back"],
+    "intent_statuses": ["ACTIVE", "PENDING", "SUPERSEDED", "RESOLVED"],
+    "risk_levels": ["low", "medium", "high", "critical"],
+    "ice_states": ["new", "checking", "connected", "reconnecting", "disconnected", "local_ws"],
+    "verbosities": ["concise", "balanced", "detailed"],
+    "interruption_sensitivities": ["low", "medium", "high"],
+    "lifecycle_actions": ["start_call", "end_call", "mute", "unmute", "manual_barge_in"]
+  },
+  "server_examples": [
+    {
+      "event_type": "bot.state_changed",
+      "state": "GREETING",
+      "reason": "call_started",
+      "turn_id": "turn_0001",
+      "timestamp_ms": 1732801200100,
+      "audio_rms": 0.24
+    },
+    {
+      "event_type": "transcript.word_stream",
+      "turn_id": "turn_0002",
+      "speaker": "bot",
+      "words": [
+        {"word": "Switching", "start_ms": 0.0, "end_ms": 210.0, "status": "spoken"},
+        {"word": "to", "start_ms": 210.0, "end_ms": 310.0, "status": "spoken"},
+        {"word": "Thursday", "start_ms": 310.0, "end_ms": 620.0, "status": "speculative"}
+      ],
+      "is_final": false
+    },
+    {
+      "event_type": "transcript.rollback_applied",
+      "turn_id": "turn_0002",
+      "interrupted_at_ms": 480.0,
+      "committed_text": "Switching to [INTERRUPTED_BY_USER]",
+      "dropped_unspoken_text": "Thursday for your booking",
+      "flush_ms": 3.4
+    },
+    {
+      "event_type": "intent.dag_snapshot",
+      "nodes": [
+        {
+          "intent_id": "int_01",
+          "utterance_span": "Book it for Tuesday",
+          "status": "SUPERSEDED",
+          "entities": {"time_constraint": "Tuesday", "action": "book_flight"},
+          "updated_at_ms": 1732801201500
+        },
+        {
+          "intent_id": "int_02",
+          "utterance_span": "actually make it Thursday",
+          "status": "ACTIVE",
+          "entities": {"time_constraint": "Thursday", "action": "book_flight"},
+          "updated_at_ms": 1732801202800
+        },
+        {
+          "intent_id": "int_03",
+          "utterance_span": "pull the billing error logs",
+          "status": "PENDING",
+          "entities": {"action": "check_logs"},
+          "updated_at_ms": 1732801202900
+        }
+      ],
+      "active_intent_id": "int_02",
+      "queued_count": 1
+    },
+    {
+      "event_type": "control.confirmation_required",
+      "confirmation_token": "tok_out_of_band_987654",
+      "tool_name": "deploy",
+      "sanitized_args": {"environment": "production", "target_node": "node_alpha"},
+      "risk_level": "critical",
+      "expires_at_ms": 1732801260000,
+      "human_summary": "Approval required to deploy node_alpha to production.",
+      "intent_id": "int_04"
+    },
+    {
+      "event_type": "control.barge_in_flush",
+      "turn_id": "turn_0002",
+      "epoch": 3,
+      "reason": "HARD_BARGE_IN",
+      "flush_ms": 2.9
+    },
+    {
+      "event_type": "telemetry.metrics_tick",
+      "vad_prob": 0.91,
+      "eou_score": 0.74,
+      "interrupt_score": 0.28,
+      "lip_aperture": 0.34,
+      "gaze_aversion": 0.12,
+      "ring_buffer_fill_ms": 240.0,
+      "ttfa_ms": 142.5,
+      "rtf": 1.72,
+      "ice_state": "connected",
+      "ws_rtt_ms": 14.2
+    },
+    {
+      "event_type": "audio.tts_chunk",
+      "turn_id": "turn_0002",
+      "epoch": 2,
+      "sample_rate_hz": 24000,
+      "pcm_b64": "AAA=",
+      "is_final": false
+    },
+    {
+      "event_type": "control.error",
+      "code": "INVALID_PAYLOAD",
+      "detail": "Malformed JSON frame"
+    }
+  ],
+  "client_examples": [
+    {
+      "type": "audio.pcm_chunk",
+      "pcm_b64": "AAAA",
+      "seq": 12,
+      "timestamp_ms": 1732801200200,
+      "transcript_hint": null
+    },
+    {
+      "type": "video.keyframe",
+      "jpeg_b64": "/9j/",
+      "frame_timestamp_ms": 1732801200500,
+      "width": 320,
+      "height": 240
+    },
+    {
+      "type": "audio.playback_ack",
+      "turn_id": "turn_0002",
+      "played_audio_ms": 480.0,
+      "client_jitter_ms": 18.5
+    },
+    {
+      "type": "control.confirm_tool_execution",
+      "confirmation_token": "tok_out_of_band_987654",
+      "approved": true
+    },
+    {
+      "type": "control.bot_config_update",
+      "persona_id": "aria_ops",
+      "voice_id": "af_heart",
+      "verbosity": "concise",
+      "interruption_sensitivity": "medium"
+    },
+    {
+      "type": "control.call_lifecycle",
+      "action": "start_call"
+    },
+    {
+      "type": "control.user_utterance",
+      "text": "Check server alpha logs",
+      "is_post_pause": false
+    }
+  ]
+}
