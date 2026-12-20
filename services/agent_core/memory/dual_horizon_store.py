@@ -45,7 +45,13 @@ class DualHorizonStore:
         self._played_audio_ms: float = 0.0
         self._recovery_cache: RecoveryEntry | None = None
         self._last_rolled_back_words: list[str] = []
+        self._last_dropped_suffix: str = ""
         self._last_committed_after_rollback: str = ""
+
+    @property
+    def last_dropped_suffix(self) -> str:
+        """Last discarded unspoken suffix stored separately from committed history."""
+        return self._last_dropped_suffix
 
     @property
     def committed_history(self) -> list[CommittedTurn]:
@@ -68,6 +74,7 @@ class DualHorizonStore:
         self._speculative_tokens = []
         self._played_audio_ms = 0.0
         self._last_rolled_back_words = []
+        self._last_dropped_suffix = ""
         self._last_committed_after_rollback = ""
 
     def append_speculative_tokens(self, tokens: list[SpeculativeToken]) -> None:
@@ -130,6 +137,7 @@ class DualHorizonStore:
 
         self._generation_state = GenerationState.INTERRUPTED
         self._last_rolled_back_words = [tok.word for tok in discarded_tokens]
+        self._last_dropped_suffix = " ".join(tok.word for tok in discarded_tokens).strip()
         self._last_committed_after_rollback = committed_line
 
         if discarded_tokens:
@@ -163,6 +171,7 @@ class DualHorizonStore:
         self._generation_state = GenerationState.COMPLETED
         self._last_committed_after_rollback = full_text
         self._last_rolled_back_words = []
+        self._last_dropped_suffix = ""
         return self.snapshot()
 
     def pop_recovery_if_valid(self, now_monotonic: float | None = None) -> list[SpeculativeToken]:
