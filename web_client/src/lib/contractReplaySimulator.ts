@@ -29,7 +29,7 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
           timestamp_ms: nowMs,
           audio_rms: 0.25,
         }),
-        mk(60, {
+        mk(80, {
           event_type: 'transcript.word_stream',
           turn_id: 'turn_greet',
           speaker: 'bot',
@@ -40,7 +40,15 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
           ],
           is_final: true,
         }),
-        mk(150, {
+        mk(220, {
+          event_type: 'bot.state_changed',
+          state: 'LISTENING',
+          reason: 'awaiting_user',
+          turn_id: 'turn_greet',
+          timestamp_ms: nowMs + 220,
+          audio_rms: 0,
+        }),
+        mk(300, {
           event_type: 'transcript.word_stream',
           turn_id: 'user_01',
           speaker: 'user',
@@ -51,7 +59,15 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
           ],
           is_final: true,
         }),
-        mk(220, {
+        mk(420, {
+          event_type: 'bot.state_changed',
+          state: 'THINKING',
+          reason: 'reconciling_turn',
+          turn_id: 'turn_01',
+          timestamp_ms: nowMs + 420,
+          audio_rms: 0,
+        }),
+        mk(500, {
           event_type: 'intent.dag_snapshot',
           nodes: [
             {
@@ -59,21 +75,21 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
               utterance_span: 'Check server alpha',
               status: 'ACTIVE',
               entities: { target_node: 'node_alpha', action: 'check_logs' },
-              updated_at_ms: nowMs + 220,
+              updated_at_ms: nowMs + 500,
             },
           ],
           active_intent_id: 'int_01',
           queued_count: 0,
         }),
-        mk(280, {
+        mk(640, {
           event_type: 'bot.state_changed',
           state: 'SPEAKING',
           reason: 'grounded_reply',
           turn_id: 'turn_01',
-          timestamp_ms: nowMs + 280,
+          timestamp_ms: nowMs + 640,
           audio_rms: 0.38,
         }),
-        mk(360, {
+        mk(700, {
           event_type: 'transcript.word_stream',
           turn_id: 'turn_01',
           speaker: 'bot',
@@ -85,7 +101,7 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
           ],
           is_final: true,
         }),
-        mk(450, {
+        mk(760, {
           event_type: 'telemetry.metrics_tick',
           vad_prob: 0.88,
           eou_score: 0.84,
@@ -131,15 +147,15 @@ export function buildReplayScenario(scenario: ReplayScenarioId, nowMs = Date.now
           timestamp_ms: nowMs + 160,
           audio_rms: 0.32,
         }),
-        mk(260, {
+        mk(440, {
           event_type: 'bot.state_changed',
           state: 'SPEAKING',
           reason: 'continue_without_flush',
           turn_id: 'turn_bc',
-          timestamp_ms: nowMs + 260,
+          timestamp_ms: nowMs + 440,
           audio_rms: 0.36,
         }),
-        mk(360, {
+        mk(520, {
           event_type: 'transcript.word_stream',
           turn_id: 'turn_bc',
           speaker: 'bot',

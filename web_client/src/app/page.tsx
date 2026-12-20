@@ -27,7 +27,7 @@ export default function FullDuplexAgentPage() {
   const [verbosity, setVerbosity] = useState<BotVerbosity>('concise');
   const [sensitivity, setSensitivity] = useState<InterruptionSensitivity>('medium');
 
-  const enqueueRef = useRef<(pcmB64: string, epoch: number) => void>(() => {});
+  const enqueueRef = useRef<(pcmB64: string, epoch: number, turnId?: string) => void>(() => {});
   const flushRef = useRef<(newEpoch?: number) => void>(() => {});
   const audioSeqRef = useRef(0);
   const activeTurnRef = useRef('turn_idle');
@@ -42,7 +42,7 @@ export default function FullDuplexAgentPage() {
     runReplayScenario,
     handleReplayConfirmation,
   } = useAgentTelemetry(sessionId, {
-    onAudioChunk: (chunk) => enqueueRef.current(chunk.pcm_b64, chunk.epoch),
+    onAudioChunk: (chunk) => enqueueRef.current(chunk.pcm_b64, chunk.epoch, chunk.turn_id),
     onBargeInFlush: (flush) => flushRef.current(flush.epoch),
   });
 
@@ -82,10 +82,10 @@ export default function FullDuplexAgentPage() {
         height,
       });
     },
-    onPlaybackAck: (playedMs) => {
+    onPlaybackAck: (playedMs, turnId) => {
       sendCommand({
         type: 'audio.playback_ack',
-        turn_id: activeTurnRef.current,
+        turn_id: turnId || activeTurnRef.current,
         played_audio_ms: playedMs,
         client_jitter_ms: 0,
       });
@@ -98,9 +98,7 @@ export default function FullDuplexAgentPage() {
   const handleStartLiveCall = async () => {
     await connect();
     await startCall(false);
-    window.setTimeout(() => {
-      sendCommand({ type: 'control.call_lifecycle', action: 'start_call' });
-    }, 150);
+    sendCommand({ type: 'control.call_lifecycle', action: 'start_call' });
   };
 
   const handleEndLiveCall = async () => {

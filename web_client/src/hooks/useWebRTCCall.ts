@@ -9,7 +9,7 @@ export interface WebRTCCallOptions {
   onDataChannelMessage?: (jsonText: string) => void;
   onAudioFrame?: (pcmBase64: string, timestampMs: number) => void;
   onVideoFrame?: (jpegBase64: string, width: number, height: number, timestampMs: number) => void;
-  onPlaybackAck?: (playedMs: number) => void;
+  onPlaybackAck?: (playedMs: number, turnId?: string) => void;
 }
 
 export interface WebRTCCallState {
@@ -64,14 +64,14 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     mediaError: null,
   });
 
-  const enqueueAgentAudio = useCallback((pcmBase64: string, epoch: number) => {
+  const enqueueAgentAudio = useCallback((pcmBase64: string, epoch: number, turnId?: string) => {
     const node = playbackNodeRef.current;
     if (!node) return;
     if (playbackCtxRef.current?.state === 'suspended') {
       void playbackCtxRef.current.resume();
     }
     const pcmBuffer = base64ToInt16ArrayBuffer(pcmBase64);
-    node.port.postMessage({ type: 'chunk', pcmBuffer, epoch }, [pcmBuffer]);
+    node.port.postMessage({ type: 'chunk', pcmBuffer, epoch, turnId }, [pcmBuffer]);
   }, []);
 
   const flushPlayback = useCallback((newEpoch?: number) => {
@@ -194,9 +194,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         botAnalyser.fftSize = 256;
         botAnalyserRef.current = botAnalyser;
         playNode.port.onmessage = (ev) => {
-          const msg = ev.data as { type: string; playedMs?: number };
+          const msg = ev.data as { type: string; playedMs?: number; turnId?: string };
           if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
-            options.onPlaybackAck?.(msg.playedMs);
+            options.onPlaybackAck?.(msg.playedMs, msg.turnId);
           }
         };
         playNode.connect(botAnalyser);

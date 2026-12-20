@@ -58,6 +58,7 @@ class DuplexPlaybackProcessor extends AudioWorkletProcessor {
     this._writeIdx = 0;
     this._available = 0;
     this._epoch = 0;
+    this._turnId = '';
     this._playedSamplesInTurn = 0;
     this._ackAccumulator = 0;
 
@@ -69,6 +70,8 @@ class DuplexPlaybackProcessor extends AudioWorkletProcessor {
         // Immediate O(1) drop on HARD_BARGE_IN
         this._readIdx = this._writeIdx;
         this._available = 0;
+        this._playedSamplesInTurn = 0;
+        this._ackAccumulator = 0;
         this._epoch = typeof msg.newEpoch === 'number' ? msg.newEpoch : this._epoch + 1;
         this.port.postMessage({ type: 'flushed', epoch: this._epoch });
         return;
@@ -80,7 +83,13 @@ class DuplexPlaybackProcessor extends AudioWorkletProcessor {
         }
         if (typeof msg.epoch === 'number' && msg.epoch > this._epoch) {
           this._epoch = msg.epoch;
+          this._turnId = typeof msg.turnId === 'string' ? msg.turnId : this._turnId;
+          this._readIdx = this._writeIdx;
+          this._available = 0;
           this._playedSamplesInTurn = 0;
+          this._ackAccumulator = 0;
+        } else if (!this._turnId && typeof msg.turnId === 'string') {
+          this._turnId = msg.turnId;
         }
         const pcmInt16 = new Int16Array(msg.pcmBuffer);
         for (let i = 0; i < pcmInt16.length; i += 1) {
@@ -119,7 +128,7 @@ class DuplexPlaybackProcessor extends AudioWorkletProcessor {
       if (this._ackAccumulator >= 1440) {
         this._ackAccumulator = 0;
         const playedMs = (this._playedSamplesInTurn / sampleRate) * 1000.0;
-        this.port.postMessage({ type: 'playback_ack', playedMs });
+        this.port.postMessage({ type: 'playback_ack', playedMs, turnId: this._turnId });
       }
     }
     return true;

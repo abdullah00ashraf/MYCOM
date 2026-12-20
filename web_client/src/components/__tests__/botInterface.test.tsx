@@ -1,10 +1,12 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { CallControlBar } from '../CallControlBar';
 import { DuplexTranscript } from '../DuplexTranscript';
 import { IntentQueuePanel } from '../IntentQueuePanel';
 import { TelemetryDrawer } from '../TelemetryDrawer';
 import { ToolConfirmationModal } from '../ToolConfirmationModal';
+import { parseClientEnvelope } from '@/contracts/protocolV2';
 import { buildReplayScenario, type ReplayScenarioId } from '@/lib/contractReplaySimulator';
 import { useAgentTelemetry } from '@/hooks/useAgentTelemetry';
 
@@ -188,5 +190,256 @@ describe('Track 3 Calling UI Components & Replay Scenarios', () => {
     await waitFor(() => {
       expect(screen.getByTestId('bot-state')).toHaveTextContent('SPEAKING');
     });
+  });
+
+  it('handles DuplexTranscript empty state and multi-speaker ordering', () => {
+    const { rerender } = render(<DuplexTranscript turns={[]} />);
+    expect(screen.getByText(/Start a call or trigger a Replay Scenario/i)).toBeInTheDocument();
+
+    rerender(
+      <DuplexTranscript
+        turns={[
+          {
+            turn_id: 'u1',
+            speaker: 'user',
+            is_final: true,
+            words: [{ word: 'Status', start_ms: 0, end_ms: 200, status: 'spoken' }],
+          },
+          {
+            turn_id: 'b1',
+            speaker: 'bot',
+            is_final: false,
+            words: [
+              { word: 'Healthy', start_ms: 0, end_ms: 240, status: 'spoken' },
+              { word: 'now', start_ms: 240, end_ms: 480, status: 'speculative' },
+            ],
+          },
+        ]}
+      />
+    );
+    expect(screen.getByText('2 turns')).toBeInTheDocument();
+    expect(screen.getByText('Caller')).toBeInTheDocument();
+    expect(screen.getByText('MYCOM Bot')).toBeInTheDocument();
+  });
+
+  it('renders entity chips and superseded pointers cleanly in IntentQueuePanel', () => {
+    render(
+      <IntentQueuePanel
+        dag={{
+          event_type: 'intent.dag_snapshot',
+          active_intent_id: 'int_b',
+          queued_count: 1,
+          nodes: [
+            {
+              intent_id: 'int_a',
+              utterance_span: 'Tuesday morning',
+              status: 'SUPERSEDED',
+              superseded_by: 'int_b',
+              entities: { time_constraint: 'Tuesday' },
+              updated_at_ms: 1000,
+            },
+            {
+              intent_id: 'int_b',
+              utterance_span: 'make it Thursday',
+              status: 'ACTIVE',
+              entities: { time_constraint: 'Thursday', action: 'book_flight' },
+              updated_at_ms: 2000,
+            },
+            {
+              intent_id: 'int_c',
+              utterance_span: 'pull billing logs',
+              status: 'PENDING',
+              entities: { action: 'check_logs' },
+              updated_at_ms: 2100,
+            },
+          ],
+        }}
+      />
+    );
+
+    expect(screen.getByTestId('intent-card-int_b')).toHaveTextContent('time_constraint: Thursday');
+    expect(screen.getByTestId('intent-card-int_a')).toHaveTextContent('-> int_b');
+    expect(screen.getByText('Queued (1)')).toBeInTheDocument();
+  });
+
+  it('blocks Approval on expired confirmation_token and supports Reject in ToolConfirmationModal', () => {
+    const onDecision = vi.fn();
+    const { rerender } = render(
+      <ToolConfirmationModal
+        confirmation={{
+          event_type: 'control.confirmation_required',
+          confirmation_token: 'tok_active_99',
+          tool_name: 'deploy',
+          sanitized_args: { environment: 'prod', canary: '10%' },
+          risk_level: 'high',
+          expires_at_ms: Date.now() + 20_000,
+          human_summary: 'Deploy canary to prod?',
+          intent_id: 'int_01',
+        }}
+        onDecision={onDecision}
+      />
+    );
+
+    expect(screen.getByText('Deploy canary to prod?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(onDecision).toHaveBeenCalledWith('tok_active_99', false);
+
+    rerender(
+      <ToolConfirmationModal
+        confirmation={{
+          event_type: 'control.confirmation_required',
+          confirmation_token: 'tok_stale_00',
+          tool_name: 'deploy',
+          sanitized_args: { environment: 'prod' },
+          risk_level: 'high',
+          expires_at_ms: Date.now() - 5000,
+          human_summary: 'Expired token modal',
+          intent_id: 'int_02',
+        }}
+        onDecision={onDecision}
+      />
+    );
+
+    expect(screen.getByText('high · EXPIRED')).toBeInTheDocument();
+    const approveBtn = screen.getByRole('button', { name: 'Approve Execution' });
+    expect(approveBtn).toBeDisabled();
+    fireEvent.click(approveBtn);
+    expect(onDecision).not.toHaveBeenCalledWith('tok_stale_00', true);
+  });
+
+  it('renders TelemetryDrawer collapsed vs open with sparklines and raw envelopes', () => {
+    const onClose = vi.fn();
+    const sampleMetric = (ttfa: number) => ({
+      event_type: 'telemetry.metrics_tick' as const,
+      vad_prob: 0.72,
+      eou_score: 0.85,
+      interrupt_score: 0.14,
+      lip_aperture: 0.21,
+      gaze_aversion: 0.05,
+      ring_buffer_fill_ms: 140,
+      ttfa_ms: ttfa,
+      rtf: 1.91,
+      ice_state: 'local_ws' as const,
+      ws_rtt_ms: 8.4,
+    });
+
+    const { rerender, container } = render(
+      <TelemetryDrawer
+        open={false}
+        onClose={onClose}
+        latestMetrics={null}
+        metricsHistory={[]}
+        eventLog={[]}
+      />
+    );
+    expect(screen.queryByLabelText('Engineering Telemetry Drawer')).not.toBeInTheDocument();
+
+    rerender(
+      <TelemetryDrawer
+        open={true}
+        onClose={onClose}
+        latestMetrics={sampleMetric(42.5)}
+        metricsHistory={[sampleMetric(60.0), sampleMetric(42.5)]}
+        eventLog={[sampleMetric(42.5)]}
+      />
+    );
+    expect(screen.getByLabelText('Engineering Telemetry Drawer')).toBeInTheDocument();
+    expect(screen.getByText('42.5 ms')).toBeInTheDocument();
+    expect(screen.getByText('1.91x')).toBeInTheDocument();
+    expect(container.querySelectorAll('polyline').length).toBeGreaterThanOrEqual(5);
+
+    fireEvent.click(screen.getByLabelText('Close Telemetry Drawer'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('dispatches valid control.bot_config_update and post-pause utterance from CallControlBar', () => {
+    const dispatchedConfig = vi.fn();
+    const onSendText = vi.fn();
+    const onRunScenario = vi.fn();
+    const voiceMap: Record<string, string> = {
+      aria_ops: 'af_heart',
+      dev_copilot: 'am_adam',
+      concierge_warm: 'bf_emma',
+    };
+
+    const { rerender } = render(
+      <CallControlBar
+        mode="live"
+        inCall={true}
+        micEnabled={true}
+        camEnabled={false}
+        inputLevel={0.25}
+        personaId="aria_ops"
+        verbosity="concise"
+        sensitivity="medium"
+        onStartCall={() => {}}
+        onEndCall={() => {}}
+        onToggleMic={() => {}}
+        onToggleCam={() => {}}
+        onManualBargeIn={() => {}}
+        onUpdateBotConfig={(p, v, s) => {
+          const env = parseClientEnvelope({
+            type: 'control.bot_config_update',
+            persona_id: p,
+            voice_id: voiceMap[p] ?? 'af_heart',
+            verbosity: v,
+            interruption_sensitivity: s,
+          });
+          dispatchedConfig(env);
+        }}
+        onSendTextUtterance={onSendText}
+        onRunReplayScenario={onRunScenario}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText('Bot Persona'), { target: { value: 'dev_copilot' } });
+    expect(dispatchedConfig).toHaveBeenLastCalledWith({
+      type: 'control.bot_config_update',
+      persona_id: 'dev_copilot',
+      voice_id: 'am_adam',
+      verbosity: 'concise',
+      interruption_sensitivity: 'medium',
+    });
+
+    fireEvent.change(screen.getByLabelText('Interruption Sensitivity'), { target: { value: 'high' } });
+    expect(dispatchedConfig).toHaveBeenLastCalledWith({
+      type: 'control.bot_config_update',
+      persona_id: 'aria_ops',
+      voice_id: 'af_heart',
+      verbosity: 'concise',
+      interruption_sensitivity: 'high',
+    });
+
+    const input = screen.getByPlaceholderText(/Send spoken\/text test turn/i);
+    fireEvent.change(input, { target: { value: 'Check node beta memory' } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    expect(onSendText).toHaveBeenCalledWith('Check node beta memory', true);
+
+    rerender(
+      <CallControlBar
+        mode="replay"
+        inCall={false}
+        micEnabled={false}
+        camEnabled={false}
+        inputLevel={0}
+        personaId="aria_ops"
+        verbosity="concise"
+        sensitivity="medium"
+        onStartCall={() => {}}
+        onEndCall={() => {}}
+        onToggleMic={() => {}}
+        onToggleCam={() => {}}
+        onManualBargeIn={() => {}}
+        onUpdateBotConfig={() => {}}
+        onSendTextUtterance={() => {}}
+        onRunReplayScenario={onRunScenario}
+      />
+    );
+    fireEvent.change(screen.getByLabelText('Replay Scenario'), {
+      target: { value: 'pause_override_and_secondary_queue' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run Scenario' }));
+    expect(onRunScenario).toHaveBeenCalledWith('pause_override_and_secondary_queue');
   });
 });

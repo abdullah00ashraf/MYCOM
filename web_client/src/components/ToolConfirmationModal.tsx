@@ -25,6 +25,8 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
 
   if (!confirmation) return null;
 
+  const isExpired = secondsLeft <= 0 || confirmation.expires_at_ms <= Date.now();
+
   return (
     <div
       role="dialog"
@@ -41,7 +43,7 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
             </h2>
           </div>
           <span className="rounded bg-rose-950/80 px-2 py-0.5 font-mono text-[10px] uppercase text-rose-300">
-            {confirmation.risk_level} · {secondsLeft}s
+            {confirmation.risk_level} · {isExpired ? 'EXPIRED' : `${secondsLeft}s`}
           </span>
         </div>
 
@@ -64,8 +66,13 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
           </button>
           <button
             type="button"
-            onClick={() => onDecision(confirmation.confirmation_token, true)}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+            disabled={isExpired}
+            onClick={() => {
+              if (!isExpired) {
+                onDecision(confirmation.confirmation_token, true);
+              }
+            }}
+            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
           >
             Approve Execution
           </button>
