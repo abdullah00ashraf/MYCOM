@@ -48,6 +48,8 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
   const captureCtxRef = useRef<AudioContext | null>(null);
   const playbackCtxRef = useRef<AudioContext | null>(null);
   const playbackNodeRef = useRef<AudioWorkletNode | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const botAnalyserRef = useRef<AnalyserNode | null>(null);
   const videoTimerRef = useRef<number | null>(null);
   const fpsModeRef = useRef<'idle_1fps' | 'active_2fps'>('idle_1fps');
 
@@ -92,6 +94,8 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
       playbackCtxRef.current = null;
     }
     playbackNodeRef.current = null;
+    micAnalyserRef.current = null;
+    botAnalyserRef.current = null;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -164,6 +168,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         captureCtxRef.current = capCtx;
         await capCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
         const source = capCtx.createMediaStreamSource(stream);
+        const micAnalyser = capCtx.createAnalyser();
+        micAnalyser.fftSize = 256;
+        micAnalyserRef.current = micAnalyser;
         const capNode = new AudioWorkletNode(capCtx, 'duplex-capture-processor');
         capNode.port.onmessage = (ev) => {
           const msg = ev.data as { type: string; pcmBuffer: ArrayBuffer; rms: number };
@@ -175,20 +182,25 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
             options.onAudioFrame?.(arrayBufferToBase64(msg.pcmBuffer), Date.now());
           }
         };
+        source.connect(micAnalyser);
         source.connect(capNode);
 
-        // 24kHz Outbound Playback Context -> AudioWorkletNode -> Speaker
+        // 24kHz Outbound Playback Context -> AudioWorkletNode -> AnalyserNode (60 FPS orb RMS) -> Speaker
         const playCtx = new AudioCtx({ sampleRate: 24000 });
         playbackCtxRef.current = playCtx;
         await playCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
         const playNode = new AudioWorkletNode(playCtx, 'duplex-playback-processor');
+        const botAnalyser = playCtx.createAnalyser();
+        botAnalyser.fftSize = 256;
+        botAnalyserRef.current = botAnalyser;
         playNode.port.onmessage = (ev) => {
           const msg = ev.data as { type: string; playedMs?: number };
           if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
             options.onPlaybackAck?.(msg.playedMs);
           }
         };
-        playNode.connect(playCtx.destination);
+        playNode.connect(botAnalyser);
+        botAnalyser.connect(playCtx.destination);
         playbackNodeRef.current = playNode;
 
         // Adaptive 1-2 FPS video keyframe sampler over canvas
@@ -258,6 +270,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     };
   }, [stopMedia]);
 
+  const getMicAnalyser = useCallback(() => micAnalyserRef.current, []);
+  const getBotAnalyser = useCallback(() => botAnalyserRef.current, []);
+
   return {
     callState: state,
     videoRef,
@@ -267,5 +282,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     toggleCam,
     enqueueAgentAudio,
     flushPlayback,
+    getMicAnalyser,
+    getBotAnalyser,
   };
 }

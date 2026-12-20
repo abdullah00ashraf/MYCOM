@@ -1,118 +1,199 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  AgentAudioChunkEvent,
-  AgentTelemetryPayload,
-  BargeInFlushEvent,
-  ConfirmationRequiredEvent,
-  DualHorizonState,
-  EpisodicIntentDAG,
-  LatencyTelemetry,
-  TurnArbitrationDecision,
-} from '@/types/telemetry';
+import {
+  type AudioTtsChunkEvent,
+  type BotLifecycleState,
+  type ClientEnvelope,
+  type ControlBargeInFlushEvent,
+  type ControlConfirmationRequiredEvent,
+  type IntentDagSnapshotEvent,
+  type ServerEnvelope,
+  type TelemetryMetricsTickEvent,
+  parseClientEnvelope,
+  parseServerEnvelope,
+} from '@/contracts/protocolV2';
+import type { TranscriptTurnView } from '@/components/DuplexTranscript';
+import { type ReplayScenarioId, buildReplayScenario } from '@/lib/contractReplaySimulator';
 
-export interface TelemetryState {
+export interface TelemetryStateV2 {
   connected: boolean;
   sessionId: string;
-  lastDecision: TurnArbitrationDecision | null;
-  decisionHistory: TurnArbitrationDecision[];
-  dualHorizon: DualHorizonState | null;
-  intentDag: EpisodicIntentDAG | null;
-  latency: LatencyTelemetry | null;
-  latencyHistory: LatencyTelemetry[];
-  lastFlush: BargeInFlushEvent | null;
-  pendingConfirmation: ConfirmationRequiredEvent | null;
+  botState: BotLifecycleState;
+  stateReason: string;
+  activeTurnId: string;
+  wsAudioRms: number;
+  turns: TranscriptTurnView[];
+  intentDag: IntentDagSnapshotEvent | null;
+  pendingConfirmation: ControlConfirmationRequiredEvent | null;
+  latestMetrics: TelemetryMetricsTickEvent | null;
+  metricsHistory: TelemetryMetricsTickEvent[];
+  lastFlush: ControlBargeInFlushEvent | null;
+  eventLog: ServerEnvelope[];
   connectionError: string | null;
 }
 
 export interface UseAgentTelemetryOptions {
   authToken?: string;
-  onAudioChunk?: (chunk: AgentAudioChunkEvent) => void;
-  onBargeInFlush?: (flush: BargeInFlushEvent) => void;
+  onAudioChunk?: (chunk: AudioTtsChunkEvent) => void;
+  onBargeInFlush?: (flush: ControlBargeInFlushEvent) => void;
 }
 
-const DEFAULT_WS_BASE =
-  process.env.NEXT_PUBLIC_AGENT_WS_URL ?? 'ws://localhost:8080';
+const DEFAULT_WS_BASE = process.env.NEXT_PUBLIC_AGENT_WS_URL ?? 'ws://localhost:8080';
 
-export function useAgentTelemetry(
-  sessionId: string,
-  options?: UseAgentTelemetryOptions
-) {
+export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetryOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const manualCloseRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
+  const replayTimersRef = useRef<number[]>([]);
   const optionsRef = useRef(options);
   optionsRef.current = options;
 
-  const [state, setState] = useState<TelemetryState>({
+  const [state, setState] = useState<TelemetryStateV2>({
     connected: false,
     sessionId,
-    lastDecision: null,
-    decisionHistory: [],
-    dualHorizon: null,
+    botState: 'IDLE',
+    stateReason: 'Ready',
+    activeTurnId: '',
+    wsAudioRms: 0,
+    turns: [],
     intentDag: null,
-    latency: null,
-    latencyHistory: [],
-    lastFlush: null,
     pendingConfirmation: null,
+    latestMetrics: null,
+    metricsHistory: [],
+    lastFlush: null,
+    eventLog: [],
     connectionError: null,
   });
 
-  const handlePayload = useCallback((rawText: string) => {
-    try {
-      const parsed = JSON.parse(rawText) as AgentTelemetryPayload;
-      if (parsed.event_type === 'AGENT_AUDIO_CHUNK') {
-        optionsRef.current?.onAudioChunk?.(parsed);
-        return;
-      }
-      if (parsed.event_type === 'BARGE_IN_FLUSH') {
-        optionsRef.current?.onBargeInFlush?.(parsed);
-      }
-
-      setState((prev) => {
-        switch (parsed.event_type) {
-          case 'TURN_ARBITRATION_DECISION':
-            return {
-              ...prev,
-              lastDecision: parsed,
-              decisionHistory: [parsed, ...prev.decisionHistory].slice(0, 20),
-            };
-          case 'DUAL_HORIZON_STATE':
-            return { ...prev, dualHorizon: parsed };
-          case 'INTENT_DAG_UPDATE':
-            return { ...prev, intentDag: parsed };
-          case 'LATENCY_TELEMETRY':
-            return {
-              ...prev,
-              latency: parsed,
-              latencyHistory: [...prev.latencyHistory, parsed].slice(-30),
-            };
-          case 'BARGE_IN_FLUSH':
-            return { ...prev, lastFlush: parsed };
-          case 'CONFIRMATION_REQUIRED':
-            return { ...prev, pendingConfirmation: parsed };
-          case 'ERROR':
-            return { ...prev, connectionError: `${parsed.code}: ${parsed.detail}` };
-          default:
-            return prev;
-        }
-      });
-    } catch {
-      // Ignore non-JSON keepalives
+  const clearReplayTimers = useCallback(() => {
+    for (const id of replayTimersRef.current) {
+      window.clearTimeout(id);
     }
+    replayTimersRef.current = [];
   }, []);
+
+  const applyServerEnvelope = useCallback((envelope: ServerEnvelope) => {
+    if (envelope.event_type === 'audio.tts_chunk') {
+      optionsRef.current?.onAudioChunk?.(envelope);
+      return;
+    }
+    if (envelope.event_type === 'control.barge_in_flush') {
+      optionsRef.current?.onBargeInFlush?.(envelope);
+    }
+
+    setState((prev) => {
+      const nextLog = [...prev.eventLog, envelope].slice(-60);
+
+      switch (envelope.event_type) {
+        case 'bot.state_changed':
+          return {
+            ...prev,
+            botState: envelope.state,
+            stateReason: envelope.reason,
+            activeTurnId: envelope.turn_id || prev.activeTurnId,
+            wsAudioRms: envelope.audio_rms,
+            eventLog: nextLog,
+          };
+
+        case 'transcript.word_stream': {
+          const idx = prev.turns.findIndex(
+            (t) => t.turn_id === envelope.turn_id && t.speaker === envelope.speaker
+          );
+          const nextTurn: TranscriptTurnView = {
+            turn_id: envelope.turn_id,
+            speaker: envelope.speaker,
+            words: envelope.words,
+            is_final: envelope.is_final,
+            rollback: idx >= 0 ? prev.turns[idx].rollback : undefined,
+          };
+          const nextTurns =
+            idx >= 0
+              ? prev.turns.map((t, i) => (i === idx ? nextTurn : t))
+              : [...prev.turns, nextTurn].slice(-30);
+          return { ...prev, turns: nextTurns, eventLog: nextLog };
+        }
+
+        case 'transcript.rollback_applied': {
+          const droppedSet = new Set(
+            envelope.dropped_unspoken_text
+              .split(/\s+/)
+              .map((w) => w.trim().toLowerCase())
+              .filter(Boolean)
+          );
+          const nextTurns = prev.turns.map((turn) => {
+            if (turn.turn_id !== envelope.turn_id || turn.speaker !== 'bot') {
+              return turn;
+            }
+            const committedClean = envelope.committed_text
+              .replace('[INTERRUPTED_BY_USER]', '')
+              .trim()
+              .split(/\s+/)
+              .filter(Boolean);
+            const updatedWords = turn.words.map((w, idx) => {
+              const spokenByPrefix = idx < committedClean.length;
+              const isDropped =
+                !spokenByPrefix &&
+                (w.status === 'speculative' || droppedSet.has(w.word.toLowerCase()));
+              return {
+                ...w,
+                status: spokenByPrefix ? ('spoken' as const) : isDropped ? ('rolled_back' as const) : w.status,
+              };
+            });
+            return { ...turn, words: updatedWords, is_final: true, rollback: envelope };
+          });
+          return { ...prev, turns: nextTurns, eventLog: nextLog };
+        }
+
+        case 'intent.dag_snapshot':
+          return { ...prev, intentDag: envelope, eventLog: nextLog };
+
+        case 'control.confirmation_required':
+          return { ...prev, pendingConfirmation: envelope, eventLog: nextLog };
+
+        case 'control.barge_in_flush':
+          return { ...prev, lastFlush: envelope, eventLog: nextLog };
+
+        case 'telemetry.metrics_tick':
+          return {
+            ...prev,
+            latestMetrics: envelope,
+            metricsHistory: [...prev.metricsHistory, envelope].slice(-30),
+            eventLog: nextLog,
+          };
+
+        case 'control.error':
+          return {
+            ...prev,
+            connectionError: `${envelope.code}: ${envelope.detail}`,
+            eventLog: nextLog,
+          };
+
+        default:
+          return { ...prev, eventLog: nextLog };
+      }
+    });
+  }, []);
+
+  const handlePayload = useCallback(
+    (rawText: string) => {
+      try {
+        const parsed = parseServerEnvelope(rawText);
+        applyServerEnvelope(parsed);
+      } catch {
+        // Ignore non-v2 noise gracefully
+      }
+    },
+    [applyServerEnvelope]
+  );
 
   const connect = useCallback(async () => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       return;
     }
     manualCloseRef.current = false;
-    let token =
-      optionsRef.current?.authToken ??
-      process.env.NEXT_PUBLIC_AGENT_AUTH_TOKEN ??
-      '';
+    let token = optionsRef.current?.authToken ?? process.env.NEXT_PUBLIC_AGENT_AUTH_TOKEN ?? '';
     if (!token) {
       try {
         const httpBase = DEFAULT_WS_BASE.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/$/, '');
@@ -124,17 +205,24 @@ export function useAgentTelemetry(
           token = data.token ?? '';
         }
       } catch {
-        // Proceed cleanly so onerror reports connection failure
+        // Leave empty so WS reports connection state cleanly
       }
     }
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    const url = `${DEFAULT_WS_BASE.replace(/\/$/, '')}/ws/call/${encodeURIComponent(sessionId)}${qs}`;
+    const params = new URLSearchParams({ protocol: 'v2' });
+    if (token) params.set('token', token);
+    const url = `${DEFAULT_WS_BASE.replace(/\/$/, '')}/ws/call/${encodeURIComponent(sessionId)}?${params.toString()}`;
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
     ws.onopen = () => {
       reconnectAttemptRef.current = 0;
-      setState((prev) => ({ ...prev, connected: true, connectionError: null }));
+      setState((prev) => ({
+        ...prev,
+        connected: true,
+        botState: 'CONNECTING',
+        stateReason: 'ws_connected',
+        connectionError: null,
+      }));
     };
 
     ws.onmessage = (event) => {
@@ -157,7 +245,7 @@ export function useAgentTelemetry(
         const delayMs = Math.min(8000, 500 * 2 ** reconnectAttemptRef.current);
         reconnectAttemptRef.current += 1;
         reconnectTimerRef.current = window.setTimeout(() => {
-          connect();
+          void connect();
         }, delayMs);
       }
     };
@@ -165,6 +253,7 @@ export function useAgentTelemetry(
 
   const disconnect = useCallback(() => {
     manualCloseRef.current = true;
+    clearReplayTimers();
     if (reconnectTimerRef.current !== null) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -173,15 +262,21 @@ export function useAgentTelemetry(
       wsRef.current.close();
       wsRef.current = null;
     }
-    setState((prev) => ({ ...prev, connected: false }));
-  }, []);
+    setState((prev) => ({
+      ...prev,
+      connected: false,
+      botState: 'IDLE',
+      stateReason: 'disconnected',
+    }));
+  }, [clearReplayTimers]);
 
-  const sendCommand = useCallback((payload: Record<string, unknown>) => {
+  const sendCommand = useCallback((command: ClientEnvelope) => {
+    const validated = parseClientEnvelope(command);
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return false;
     }
-    ws.send(JSON.stringify(payload));
+    ws.send(JSON.stringify(validated));
     return true;
   }, []);
 
@@ -189,9 +284,72 @@ export function useAgentTelemetry(
     setState((prev) => ({ ...prev, pendingConfirmation: null }));
   }, []);
 
+  const resetReplaySession = useCallback(() => {
+    clearReplayTimers();
+    setState((prev) => ({
+      ...prev,
+      botState: 'IDLE',
+      stateReason: 'Ready',
+      turns: [],
+      intentDag: null,
+      pendingConfirmation: null,
+      lastFlush: null,
+      connectionError: null,
+    }));
+  }, [clearReplayTimers]);
+
+  const runReplayScenario = useCallback(
+    (scenario: ReplayScenarioId) => {
+      resetReplaySession();
+      const steps = buildReplayScenario(scenario);
+      for (const step of steps) {
+        const tid = window.setTimeout(() => {
+          applyServerEnvelope(step.envelope);
+        }, step.delayMs);
+        replayTimersRef.current.push(tid);
+      }
+    },
+    [applyServerEnvelope, resetReplaySession]
+  );
+
+  const handleReplayConfirmation = useCallback(
+    (confirmationToken: string, approved: boolean) => {
+      clearPendingConfirmation();
+      applyServerEnvelope(
+        parseServerEnvelope({
+          event_type: 'bot.state_changed',
+          state: 'SPEAKING',
+          reason: approved ? 'deploy_confirmed' : 'deploy_cancelled',
+          turn_id: 'turn_sec_ack',
+          timestamp_ms: Date.now(),
+          audio_rms: 0.25,
+        })
+      );
+      applyServerEnvelope(
+        parseServerEnvelope({
+          event_type: 'transcript.word_stream',
+          turn_id: 'turn_sec_ack',
+          speaker: 'bot',
+          words: [
+            {
+              word: approved ? 'Deployment queued for production.' : 'Deployment cancelled safely.',
+              start_ms: 0,
+              end_ms: 600,
+              status: 'spoken',
+            },
+          ],
+          is_final: true,
+        })
+      );
+      void confirmationToken;
+    },
+    [applyServerEnvelope, clearPendingConfirmation]
+  );
+
   useEffect(() => {
     return () => {
       manualCloseRef.current = true;
+      clearReplayTimers();
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
       }
@@ -199,7 +357,7 @@ export function useAgentTelemetry(
         wsRef.current.close();
       }
     };
-  }, []);
+  }, [clearReplayTimers]);
 
   return {
     telemetry: state,
@@ -208,5 +366,8 @@ export function useAgentTelemetry(
     sendCommand,
     clearPendingConfirmation,
     ingestDataChannelJson: handlePayload,
+    runReplayScenario,
+    handleReplayConfirmation,
+    applyServerEnvelope,
   };
 }
