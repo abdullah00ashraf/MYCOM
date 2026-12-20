@@ -1,4 +1,4 @@
-"""Evaluates Memory Rollback Alignment Accuracy (RAA), RTF, and TTFA after randomized barge-ins."""
+"""Evaluates Memory Rollback Alignment Accuracy (RAA), RTF, TTFA, and multi-clause underruns."""
 
 from __future__ import annotations
 
@@ -12,13 +12,14 @@ import numpy as np
 
 from services.agent_core.memory.dual_horizon_store import DualHorizonStore
 from services.agent_core.memory.rollback_engine import RollbackEngine
-from services.agent_core.synthesis.kokoro_engine import KokoroEngine
+from services.agent_core.synthesis.kokoro_engine import KokoroEngine, split_streaming_clauses
 from services.agent_core.transport.audio_ring_buffer import AudioRingBuffer
 
 
 @dataclass(frozen=True)
 class RollbackEvalReport:
     backend: str
+    ov_device: str
     num_trials: int
     exact_matches: int
     within_one_word_matches: int
@@ -28,6 +29,74 @@ class RollbackEvalReport:
     realtime_multiple: float
     ttfa_p50_ms: float
     ttfa_p95_ms: float
+    underrun_events: int
+    non_silent_verified: bool
+
+
+async def measure_multiclause_underruns(
+    tts: KokoroEngine,
+    text: str = (
+        "Checking node alpha now. Memory pressure across all containers stays balanced and healthy, "
+        "while background telemetry checkpoints continue flushing reliably without any dropped packets."
+    ),
+) -> int:
+    """Streams 3+ consecutive clauses via async producer-consumer and counts ring-buffer underruns."""
+    clauses = split_streaming_clauses(
+        text,
+        first_clause_max_words=tts.first_clause_max_words,
+        clause_max_words=tts.clause_max_words,
+    )
+    assert len(clauses) >= 3, f"Expected >=3 clauses, got {len(clauses)}: {clauses}"
+
+    ring = AudioRingBuffer(sample_rate_hz=tts.sample_rate_hz, capacity_ms=8000, jitter_compensation_ms=45.0)
+    epoch = ring.begin_turn("underrun_probe")
+    queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=3)
+
+    async def _producer() -> None:
+        try:
+            async for chunk in tts.synthesize_stream(text):
+                await queue.put(chunk.pcm_s16le)
+        finally:
+            await queue.put(None)
+
+    prod_task = asyncio.create_task(_producer())
+    stream_eof = False
+    frame_ms = 20
+    pace_start: float | None = None
+    pace_step = 0
+
+    try:
+        while True:
+            while not queue.empty():
+                item = queue.get_nowait()
+                if item is None:
+                    stream_eof = True
+                else:
+                    ring.write_pcm(item, epoch=epoch)
+
+            if ring.available_bytes > 0:
+                _ = ring.read_frame(frame_ms, expect_more=not stream_eof)
+                if pace_start is None:
+                    pace_start = time.perf_counter()
+                pace_step += 1
+                target_t = pace_start + (pace_step * 0.020)
+                rem = target_t - time.perf_counter()
+                if rem > 0:
+                    await asyncio.sleep(rem)
+            elif stream_eof:
+                break
+            else:
+                item = await queue.get()
+                if item is None:
+                    stream_eof = True
+                else:
+                    ring.write_pcm(item, epoch=epoch)
+    finally:
+        if not prod_task.done():
+            prod_task.cancel()
+        await asyncio.gather(prod_task, return_exceptions=True)
+
+    return ring.underrun_events
 
 
 async def evaluate_rollback_accuracy(
@@ -35,13 +104,15 @@ async def evaluate_rollback_accuracy(
     seed: int = 42,
     load_pipeline: bool = False,
     accelerator: str = "auto",
+    ov_device: str = "auto",
 ) -> RollbackEvalReport:
-    """Runs randomized acoustic barge-ins and measures word-level RAA, RTF, and clause TTFA."""
+    """Runs randomized acoustic barge-ins and measures RAA, RTF, non-silent Clause-1 TTFA, and underruns."""
     rng = np.random.default_rng(seed)
     tts = KokoroEngine(
         sample_rate_hz=24000,
         load_pipeline=load_pipeline,
         accelerator=accelerator,
+        ov_device=ov_device,
     )
 
     utterances = [
@@ -52,7 +123,6 @@ async def evaluate_rollback_accuracy(
         "I verified the telemetry ledger checksum and notified the quality assurance channel.",
     ]
 
-    # Warm once outside timed loop when neural weights are active
     if load_pipeline and tts.pipeline_loaded:
         async for _ in tts.synthesize_stream("Warmup check."):
             pass
@@ -63,6 +133,8 @@ async def evaluate_rollback_accuracy(
     ttfa_samples_ms: list[float] = []
     audio_sec_total = 0.0
     synth_wall_sec_total = 0.0
+    non_silent_all = True
+    underrun_events = 0
 
     try:
         for trial in range(num_trials):
@@ -76,12 +148,15 @@ async def evaluate_rollback_accuracy(
             store.begin_assistant_turn(turn_id)
 
             all_tokens = []
-            first_chunk = True
+            first_nonsilent_recorded = False
             t_trial0 = time.perf_counter()
             async for chunk in tts.synthesize_stream(sentence):
-                if first_chunk:
+                samples = np.frombuffer(chunk.pcm_s16le, dtype=np.int16)
+                has_signal = samples.size > 0 and int(np.max(np.abs(samples))) > 0
+                non_silent_all = non_silent_all and has_signal
+                if not first_nonsilent_recorded and has_signal:
                     ttfa_samples_ms.append(round((time.perf_counter() - t_trial0) * 1000.0, 2))
-                    first_chunk = False
+                    first_nonsilent_recorded = True
                 all_tokens.extend(chunk.word_alignments)
                 store.append_speculative_tokens(chunk.word_alignments)
                 ring.write_pcm(chunk.pcm_s16le, epoch=epoch)
@@ -117,12 +192,15 @@ async def evaluate_rollback_accuracy(
                 pred_words[: min(len(pred_words), len(gt_words))] == gt_words[: min(len(pred_words), len(gt_words))]
             ):
                 within_one_matches += 1
+
+        underrun_events = await measure_multiclause_underruns(tts)
     finally:
         tts.close()
 
     rtf = audio_sec_total / max(synth_wall_sec_total, 1e-6)
     return RollbackEvalReport(
         backend=tts.backend_name,
+        ov_device=tts.ov_device_active,
         num_trials=num_trials,
         exact_matches=exact_matches,
         within_one_word_matches=within_one_matches,
@@ -132,6 +210,8 @@ async def evaluate_rollback_accuracy(
         realtime_multiple=round(rtf, 2),
         ttfa_p50_ms=round(float(np.percentile(ttfa_samples_ms, 50)), 2) if ttfa_samples_ms else 0.0,
         ttfa_p95_ms=round(float(np.percentile(ttfa_samples_ms, 95)), 2) if ttfa_samples_ms else 0.0,
+        underrun_events=underrun_events,
+        non_silent_verified=non_silent_all,
     )
 
 
@@ -140,6 +220,7 @@ def main() -> None:
     parser.add_argument("--live-tts", action="store_true", help="Run evaluation with neural Kokoro weights")
     parser.add_argument("--trials", type=int, default=None)
     parser.add_argument("--accelerator", type=str, default="auto")
+    parser.add_argument("--ov-device", type=str, default="auto")
     args = parser.parse_args()
 
     num_trials = args.trials if args.trials is not None else (10 if args.live_tts else 60)
@@ -148,6 +229,7 @@ def main() -> None:
             num_trials=num_trials,
             load_pipeline=args.live_tts,
             accelerator=args.accelerator,
+            ov_device=args.ov_device,
         )
     )
     print(json.dumps(report.__dict__, indent=2))

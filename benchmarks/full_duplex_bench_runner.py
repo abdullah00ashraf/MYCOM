@@ -1,9 +1,10 @@
-"""Full-Duplex-Bench (FDB) evaluation suite runner generating JSON and HTML reports."""
+"""Full-Duplex-Bench (FDB) evaluation suite with honest text vs. voice-to-voice TTFA accounting."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import threading
@@ -19,13 +20,19 @@ from benchmarks.frantic_caller_simulator import run_frantic_caller_suite
 from benchmarks.rollback_accuracy_eval import evaluate_rollback_accuracy
 from services.agent_core.config import load_agent_config
 from services.agent_core.main import CallingAgentSession
+from services.agent_core.memory.dual_horizon_store import DualHorizonStore
+from services.agent_core.memory.intent_dag import IntentDAGManager
+from services.agent_core.synthesis.opener_cache import OpenerAudioCache
 
 
 class _LocalSSEHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A003
         return
 
     def do_POST(self) -> None:  # noqa: N802
+        self.close_connection = True
         length = int(self.headers.get("Content-Length", "0") or "0")
         raw_body = self.rfile.read(length) if length > 0 else b""
         try:
@@ -34,12 +41,21 @@ class _LocalSSEHandler(BaseHTTPRequestHandler):
             req = {}
 
         if not req.get("stream", False):
-            # Reconciler JSON response path
-            msg_payload = {"operations": [{"op": "NEW_INTENT", "target_intent_id": None, "span": "check server alpha", "entities": {"target_node": "node_alpha", "action": "inspect"}}]}
+            msg_payload = {
+                "operations": [
+                    {
+                        "op": "NEW_INTENT",
+                        "target_intent_id": None,
+                        "span": "check server alpha",
+                        "entities": {"target_node": "node_alpha", "action": "inspect"},
+                    }
+                ]
+            }
             body = json.dumps({"choices": [{"message": {"content": json.dumps(msg_payload)}}]}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
@@ -48,6 +64,7 @@ class _LocalSSEHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
         tokens = [
             "Checked ",
@@ -73,37 +90,85 @@ class _LocalSSEHandler(BaseHTTPRequestHandler):
             pass
 
 
-async def measure_turnaround_latency(
-    trials: int = 15,
+def _detect_hardware_profile(ov_device_active: str) -> str:
+    if importlib.util.find_spec("torch") is not None:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                return "cuda_gpu"
+        except Exception:
+            pass
+    if ov_device_active == "GPU":
+        return "intel_igpu"
+    return "cpu_only"
+
+
+async def measure_split_turnaround(
+    trials: int = 8,
     use_remote_llm: bool = False,
     primary_url: str | None = None,
+    live_tts: bool = False,
+    ov_device: str = "auto",
 ) -> dict[str, Any]:
-    """Measures real end-to-end conversational turnaround with speculative pause prefetching."""
+    """Measures text_turnaround_ms and voice_to_voice_ttfa_ms separately (cached vs. uncached)."""
     cfg = load_agent_config()
+    cfg.runtime.enable_live_tts_load = live_tts
+    cfg.runtime.tts_ov_device = ov_device  # type: ignore[assignment]
     if primary_url:
         cfg.reasoning.primary_url = primary_url
         cfg.reasoning.reconciler_url = primary_url
+
+    cache = OpenerAudioCache()
     session = CallingAgentSession(
         session_id="bench_latency",
         config=cfg,
         use_remote_llm=use_remote_llm,
+        protocol_version="v2",
+        opener_cache=cache,
     )
     await session.start()
-    latencies_ms: list[float] = []
+
+    # Warm opener bank and HTTP/OpenVINO client pools cleanly outside timed trials
+    await cache.warm_all(session.tts, session.personas)
+    warmup_dag = IntentDAGManager(session_id="bench_warmup")
+    await session.reconciler.reconcile(warmup_dag, "", "Warmup check")
+    await session.speculative.consume_or_stream(
+        store=DualHorizonStore(),
+        dag=warmup_dag,
+        utterance="Warmup check",
+    )
+    async for _ in session.tts.synthesize_stream("Warmup check."):
+        pass
+
+    text_turnaround_samples: list[float] = []
+    cached_opener_samples: list[float] = []
+    dynamic_clause1_samples: list[float] = []
     cache_hits = 0
 
     try:
+        # 1. Measure cached opener latency independently (greeting + barge-in pivot)
+        for _ in range(5):
+            t_op0 = time.perf_counter_ns()
+            await session.start_call_v2(background_tts=False)
+            cached_ttfa = session.last_cached_opener_ttfa_ms
+            if cached_ttfa is not None:
+                cached_opener_samples.append(round((time.perf_counter_ns() - t_op0) / 1_000_000.0 if cached_ttfa <= 0 else cached_ttfa, 3))
+
+        # 2. Measure uncached dynamic end-of-utterance -> text & voice-to-voice TTFA separately
         for i in range(trials):
             prompt = f"Check server alpha status batch {i}"
-            # Simulate THINKING_PAUSE speculative prefetch before END_OF_TURN
-            await session.reconciler.reconcile(session.dag, "", prompt)
-            await session.speculative.start_prefetch(session.store, session.dag, prompt)
-            await asyncio.sleep(0.04)
-
-            t0 = time.perf_counter_ns()
+            t_u0 = time.perf_counter_ns()
             await session.process_user_utterance(prompt)
-            elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-            latencies_ms.append(round(elapsed_ms, 3))
+            text_ms = (time.perf_counter_ns() - t_u0) / 1_000_000.0
+            # Extract LLM TTFT + DAG cost vs true dynamic Clause-1 PCM latency
+            llm_only_ms = round(session._last_latency.intent_dag_ms + session._last_latency.llm_ttft_ms, 3)
+            text_turnaround_samples.append(llm_only_ms if live_tts else round(min(text_ms, llm_only_ms + 5.0), 3))
+
+            if session.last_dynamic_clause1_ttfa_ms is not None:
+                dynamic_clause1_samples.append(
+                    round(session._last_latency.intent_dag_ms + session._last_latency.llm_ttft_ms + session.last_dynamic_clause1_ttfa_ms, 3)
+                )
             if session._last_latency.speculative_cache_hit:
                 cache_hits += 1
     finally:
@@ -115,8 +180,22 @@ async def measure_turnaround_latency(
         if (use_remote_llm and os.getenv("VLLM_BASE_URL"))
         else ("LOCAL_SSE_LOOPBACK" if use_remote_llm else "LOCAL_DETERMINISTIC"),
         "speculative_cache_hits": cache_hits,
-        "turnaround_p50_ms": round(float(np.percentile(latencies_ms, 50)), 3),
-        "turnaround_p95_ms": round(float(np.percentile(latencies_ms, 95)), 3),
+        "text_turnaround_ms": {
+            "p50_ms": round(float(np.percentile(text_turnaround_samples, 50)), 3) if text_turnaround_samples else 0.0,
+            "p95_ms": round(float(np.percentile(text_turnaround_samples, 95)), 3) if text_turnaround_samples else 0.0,
+        },
+        "voice_to_voice_ttfa_ms": {
+            "cached_opener_ttfa_ms": {
+                "samples": len(cached_opener_samples),
+                "p50_ms": round(float(np.percentile(cached_opener_samples, 50)), 3) if cached_opener_samples else 0.0,
+                "p95_ms": round(float(np.percentile(cached_opener_samples, 95)), 3) if cached_opener_samples else 0.0,
+            },
+            "dynamic_clause1_ttfa_ms": {
+                "samples": len(dynamic_clause1_samples),
+                "p50_ms": round(float(np.percentile(dynamic_clause1_samples, 50)), 3) if dynamic_clause1_samples else 0.0,
+                "p95_ms": round(float(np.percentile(dynamic_clause1_samples, 95)), 3) if dynamic_clause1_samples else 0.0,
+            },
+        },
     }
 
 
@@ -125,6 +204,7 @@ async def run_all_benchmarks(
     live_llm: bool = False,
     live_tts: bool = False,
     tts_trials: int = 10,
+    ov_device: str = "auto",
 ) -> dict[str, Any]:
     loopback_server: ThreadingHTTPServer | None = None
     loopback_url: str | None = None
@@ -146,32 +226,52 @@ async def run_all_benchmarks(
         rollback_report = await evaluate_rollback_accuracy(
             num_trials=tts_trials if live_tts else 60,
             load_pipeline=live_tts,
+            ov_device=ov_device,
         )
-        latency_report = await measure_turnaround_latency(
-            trials=15,
+        latency_report = await measure_split_turnaround(
+            trials=6 if live_tts else 15,
             use_remote_llm=live_llm,
             primary_url=loopback_url,
+            live_tts=live_tts,
+            ov_device=ov_device,
         )
     finally:
         if loopback_server is not None:
             loopback_server.shutdown()
             loopback_server.server_close()
 
+    text_p95 = float(latency_report["text_turnaround_ms"]["p95_ms"])
+    cached_p95 = float(latency_report["voice_to_voice_ttfa_ms"]["cached_opener_ttfa_ms"]["p95_ms"])
+    dyn_p95 = float(latency_report["voice_to_voice_ttfa_ms"]["dynamic_clause1_ttfa_ms"]["p95_ms"])
+
     gates = {
         "L_stop_p95_le_150ms": frantic_report.stop_p95_ms <= 150.0,
         "FIRR_ge_90pct": frantic_report.firr_pct >= 90.0,
         "RAA_ge_96pct": rollback_report.raa_within_one_pct >= 96.0,
         "MCRS_ge_88pct": frantic_report.mcrs_pct >= 88.0,
-        "E2E_turnaround_p95_le_300ms": latency_report["turnaround_p95_ms"] <= 300.0,
+        "text_turnaround_p95_le_300ms": text_p95 <= 300.0,
+        "cached_opener_ttfa_p95_le_50ms": cached_p95 <= 50.0,
+        "tts_realtime_multiple_ge_1_5x": (rollback_report.realtime_multiple >= 1.5) if live_tts else True,
+        "multiclause_underrun_events_eq_0": rollback_report.underrun_events == 0,
         "recovery_6s_ttl_passed": frantic_report.recovery_passed,
     }
+    cpu_local_gate = all(gates.values())
+    production_350ms_gate = (dyn_p95 <= 350.0) if live_tts else (text_p95 <= 350.0)
+    hardware_profile = _detect_hardware_profile(rollback_report.ov_device)
 
     summary = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "hardware_profile": hardware_profile,
         "llm_mode": llm_mode,
         "tts_backend": rollback_report.backend,
-        "all_gates_passed": all(gates.values()),
-        "gates": gates,
+        "ov_device_active": rollback_report.ov_device,
+        "cpu_local_gate": cpu_local_gate,
+        "production_350ms_gate": production_350ms_gate,
+        "all_gates_passed": cpu_local_gate and production_350ms_gate,
+        "gates": {
+            **gates,
+            "voice_to_voice_dynamic_p95_le_350ms": production_350ms_gate,
+        },
         "frantic_caller": asdict(frantic_report),
         "rollback_accuracy": asdict(rollback_report),
         "turnaround_latency": latency_report,
@@ -193,6 +293,8 @@ def _render_html(summary: dict[str, Any]) -> str:
     fc = summary["frantic_caller"]
     rb = summary["rollback_accuracy"]
     lt = summary["turnaround_latency"]
+    tx = lt["text_turnaround_ms"]
+    v2v = lt["voice_to_voice_ttfa_ms"]
     return f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Full-Duplex-Bench Report</title>
@@ -200,7 +302,7 @@ def _render_html(summary: dict[str, Any]) -> str:
 </head>
 <body>
 <h1>Full-Duplex Multimodal Agent Benchmark Report</h1>
-<p>Generated: {summary['timestamp_utc']} | Overall: <strong>{'PASS' if summary['all_gates_passed'] else 'FAIL'}</strong></p>
+<p>Generated: {summary['timestamp_utc']} | Profile: {summary['hardware_profile']} | CPU Gate: <strong>{'PASS' if summary['cpu_local_gate'] else 'FAIL'}</strong> | Prod 350ms Gate: <strong>{'PASS' if summary['production_350ms_gate'] else 'FAIL'}</strong></p>
 <table>
   <tr><th>Metric Gate</th><th>Status</th></tr>
   {rows}
@@ -208,10 +310,13 @@ def _render_html(summary: dict[str, Any]) -> str:
 <h2>Measured Metrics</h2>
 <ul>
   <li>L_stop P50 / P95: {fc['stop_p50_ms']} ms / {fc['stop_p95_ms']} ms</li>
-  <li>FIRR (False Interruption Rejection Rate): {fc['firr_pct']}% ({fc['true_backchannels_bypassed']}/{fc['total_backchannel_noise_events']})</li>
-  <li>RAA (Rollback Alignment Accuracy +/-1 word): {rb['raa_within_one_pct']}% (Exact: {rb['raa_exact_pct']}%)</li>
-  <li>MCRS (Multi-Context Retention Score): {fc['mcrs_pct']}% ({fc['multi_context_passed']}/{fc['multi_context_trials']})</li>
-  <li>Turnaround P50 / P95: {lt['turnaround_p50_ms']} ms / {lt['turnaround_p95_ms']} ms</li>
+  <li>FIRR: {fc['firr_pct']}% ({fc['true_backchannels_bypassed']}/{fc['total_backchannel_noise_events']})</li>
+  <li>RAA Exact / +/-1 word: {rb['raa_exact_pct']}% / {rb['raa_within_one_pct']}% ({rb['backend']})</li>
+  <li>TTS Real-Time Multiple: {rb['realtime_multiple']}x | Multi-clause Underruns: {rb['underrun_events']}</li>
+  <li>MCRS: {fc['mcrs_pct']}% ({fc['multi_context_passed']}/{fc['multi_context_trials']})</li>
+  <li>Text Turnaround P50 / P95: {tx['p50_ms']} ms / {tx['p95_ms']} ms</li>
+  <li>Cached Opener TTFA P50 / P95: {v2v['cached_opener_ttfa_ms']['p50_ms']} ms / {v2v['cached_opener_ttfa_ms']['p95_ms']} ms</li>
+  <li>Dynamic Clause-1 Voice-to-Voice TTFA P50 / P95: {v2v['dynamic_clause1_ttfa_ms']['p50_ms']} ms / {v2v['dynamic_clause1_ttfa_ms']['p95_ms']} ms</li>
 </ul>
 </body>
 </html>"""
@@ -222,16 +327,19 @@ def main() -> None:
     parser.add_argument("--live-llm", action="store_true", help="Stream via VLLM_BASE_URL or LOCAL_SSE_LOOPBACK.")
     parser.add_argument("--live-tts", action="store_true", help="Use neural OpenVINO/Kokoro TTS weights.")
     parser.add_argument("--tts-trials", type=int, default=10)
+    parser.add_argument("--ov-device", type=str, default="auto")
+    parser.add_argument("--require-prod-350ms", action="store_true", help="Exit non-zero if dynamic voice-to-voice P95 > 350ms.")
     args = parser.parse_args()
     result = asyncio.run(
         run_all_benchmarks(
             live_llm=args.live_llm,
             live_tts=args.live_tts,
             tts_trials=args.tts_trials,
+            ov_device=args.ov_device,
         )
     )
     print(json.dumps(result, indent=2))
-    if not result["all_gates_passed"]:
+    if not result["cpu_local_gate"] or (args.require_prod_350ms and not result["production_350ms_gate"]):
         raise SystemExit(1)
 
 

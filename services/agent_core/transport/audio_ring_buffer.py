@@ -68,6 +68,7 @@ class AudioRingBuffer:
         self._last_flush_duration_ms = 0.0
         self._overflow_events = 0
         self._last_overflow_bytes = 0
+        self._underrun_events = 0
 
     @property
     def epoch(self) -> int:
@@ -88,6 +89,11 @@ class AudioRingBuffer:
     def overflow_events(self) -> int:
         with self._lock:
             return self._overflow_events
+
+    @property
+    def underrun_events(self) -> int:
+        with self._lock:
+            return self._underrun_events
 
     @property
     def last_overflow_bytes(self) -> int:
@@ -125,6 +131,7 @@ class AudioRingBuffer:
             self._turn_written_bytes = 0
             self._turn_played_bytes = 0
             self._turn_flushed_bytes = 0
+            self._underrun_events = 0
             self._turn_start_ns = time.perf_counter_ns()
             return self._epoch
 
@@ -190,10 +197,14 @@ class AudioRingBuffer:
             self._turn_played_bytes += to_read
             return bytes(out)
 
-    def read_frame(self, frame_duration_ms: int = 20) -> bytes:
-        """Reads exactly one frame_duration_ms slice if available (or partial available aligned)."""
+    def read_frame(self, frame_duration_ms: int = 20, expect_more: bool = False) -> bytes:
+        """Reads one frame_duration_ms slice; counts an underrun if short while producer is active."""
         target_bytes = int((self.sample_rate_hz * frame_duration_ms) / 1000.0) * self.bytes_per_sample
-        return self.read_pcm(target_bytes)
+        data = self.read_pcm(target_bytes)
+        if expect_more and len(data) < target_bytes:
+            with self._lock:
+                self._underrun_events += 1
+        return data
 
     def flush(self) -> FlushReceipt:
         """Atomically drops all unplayed buffered packets in O(1) and bumps generation epoch."""

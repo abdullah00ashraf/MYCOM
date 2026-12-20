@@ -74,3 +74,24 @@ def test_ring_buffer_overflow_backpressure_counters() -> None:
     assert buf.free_bytes == 0
     assert buf.overflow_events == 1
     assert buf.last_overflow_bytes == 600
+
+
+def test_ring_buffer_underrun_tracking_distinguishes_active_vs_eof_drain() -> None:
+    buf = AudioRingBuffer(sample_rate_hz=24000, channels=1, capacity_ms=200)
+    ep = buf.begin_turn("turn_und")
+    frame_20ms = b"\x01\x00" * 480  # 960 bytes = 20ms @ 24kHz mono s16le
+    buf.write_pcm(frame_20ms, epoch=ep)
+
+    # Reading full frame while expect_more=True produces 0 underruns
+    out = buf.read_frame(20, expect_more=True)
+    assert len(out) == 960
+    assert buf.underrun_events == 0
+
+    # Reading when empty while producer still active triggers underrun
+    short = buf.read_frame(20, expect_more=True)
+    assert short == b""
+    assert buf.underrun_events == 1
+
+    # End-of-turn drain (expect_more=False) does not inflate underruns
+    _ = buf.read_frame(20, expect_more=False)
+    assert buf.underrun_events == 1
