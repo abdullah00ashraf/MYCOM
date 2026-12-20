@@ -227,3 +227,140 @@ async def test_openvino_kokoro_pred_dur_alignment_and_rollback() -> None:
         assert len(state.rolled_back_words) > 0
     finally:
         engine.close()
+
+
+def test_split_streaming_clauses_asymmetric_and_no_dangling_tails() -> None:
+    from services.agent_core.synthesis.kokoro_engine import split_streaming_clauses
+
+    text = (
+        "I checked server alpha and its memory pressure stays healthy across every node right now, "
+        "while background telemetry jobs continue checkpointing cleanly without any packet loss."
+    )
+    clauses = split_streaming_clauses(text, first_clause_max_words=5, clause_max_words=14)
+    assert len(clauses) >= 3
+    first_words = clauses[0].split()
+    assert 3 <= len(first_words) <= 5
+    # Avoid dangling conjunction "and" at 5th word -> trims to 4 words ("I checked server alpha")
+    assert first_words[-1].lower() != "and"
+    assert clauses[0] == "I checked server alpha"
+
+
+@pytest.mark.asyncio
+async def test_opener_cache_mid_opener_and_mid_clause1_splice_rollbacks() -> None:
+    import asyncio
+    from services.agent_core.main import CallingAgentSession
+    from services.agent_core.synthesis.opener_cache import OpenerAudioCache
+
+    # Case A: Interrupt MID-OPENER cancels dynamic Clause 1 producer cleanly with 0 leaked words
+    cache = OpenerAudioCache()
+    sess = CallingAgentSession(session_id="splice_mid_opener", opener_cache=cache)
+    await sess.start()
+    try:
+        # Warm opener clip ("Sure switching now — please stand by" ~1.1s long enough to interrupt midway)
+        clip = await cache.warm_single(
+            sess.tts,
+            key="pivot_long",
+            text="Sure, switching your primary request now —",
+            voice_id=sess.bot_fsm.persona.voice_id,
+        )
+        assert clip is not None and clip.duration_ms > 450.0
+
+        # Slow dynamic Clause 1 synthesis by 250ms so mid-opener interrupt catches producer in flight
+        orig_synth = sess.tts.synthesize_single_clause
+
+        async def _slow_clause(clause: str, voice: str | None = None, start_word_idx: int = 0, start_offset_ms: float = 0.0):
+            await asyncio.sleep(0.25)
+            return await orig_synth(clause, voice=voice, start_word_idx=start_word_idx, start_offset_ms=start_offset_ms)
+
+        sess.tts.synthesize_single_clause = _slow_clause  # type: ignore[method-assign]
+
+        task = asyncio.create_task(
+            sess._synthesize_and_stream(
+                reply_text="deploying production Kubernetes containers across clusters now.",
+                turn_t0_ns=0,
+                dag_ms=0.0,
+                ttft_ms=0.2,
+                cache_hit=False,
+                is_recovery=False,
+                stream_delay_ms=10.0,
+                opener_clip=clip,
+            )
+        )
+        await asyncio.sleep(0.16)
+        receipt, dh_state = await sess.handle_hard_barge_in()
+        await asyncio.gather(task, return_exceptions=True)
+
+        assert receipt.flush_duration_ms < 15.0
+        committed = dh_state.committed_transcript_after_rollback
+        assert "[INTERRUPTED_BY_USER]" in committed
+        assert "Kubernetes" not in committed
+        assert "containers" not in committed
+        assert "clusters" not in committed
+        assert len(dh_state.rolled_back_words) > 0
+    finally:
+        await sess.close()
+
+    # Case B: Interrupt MID-DYNAMIC-CLAUSE-1 commits full opener + spoken Clause 1 prefix and drops suffix
+    cache2 = OpenerAudioCache()
+    sess2 = CallingAgentSession(session_id="splice_mid_clause1", opener_cache=cache2)
+    await sess2.start()
+    try:
+        clip2 = await cache2.warm_single(
+            sess2.tts,
+            key="pivot_got_it",
+            text="Got it",
+            voice_id=sess2.bot_fsm.persona.voice_id,
+        )
+        assert clip2 is not None
+        task2 = asyncio.create_task(
+            sess2._synthesize_and_stream(
+                reply_text="checking server alpha utilization across every availability zone today.",
+                turn_t0_ns=0,
+                dag_ms=0.0,
+                ttft_ms=0.2,
+                cache_hit=False,
+                is_recovery=False,
+                stream_delay_ms=10.0,
+                opener_clip=clip2,
+            )
+        )
+        # Wait long enough for opener ("Got it") + initial dynamic Clause 1 words to play
+        await asyncio.sleep((clip2.duration_ms / 1000.0) * 0.55 + 0.35)
+        _, dh2 = await sess2.handle_hard_barge_in()
+        await asyncio.gather(task2, return_exceptions=True)
+
+        committed2 = dh2.committed_transcript_after_rollback
+        assert "Got it" in committed2
+        assert "[INTERRUPTED_BY_USER]" in committed2
+        assert "today." not in committed2
+        assert len(dh2.rolled_back_words) > 0
+    finally:
+        await sess2.close()
+
+
+@pytest.mark.asyncio
+async def test_openvino_multiclause_producer_consumer_zero_underruns() -> None:
+    from pathlib import Path
+    from benchmarks.rollback_accuracy_eval import measure_multiclause_underruns
+    from services.agent_core.synthesis.kokoro_engine import KokoroEngine, HAS_OPENVINO, HAS_PYKOKORO
+
+    ov_xml = Path("c:/Producttolaunch/MYCOM/.cache/openvino_kokoro/openvino_model.xml")
+    if not HAS_OPENVINO or not HAS_PYKOKORO or not ov_xml.exists():
+        pytest.skip("OpenVINO Kokoro INT8 IR cache not populated")
+
+    engine = KokoroEngine(
+        sample_rate_hz=24000,
+        first_clause_max_words=5,
+        clause_max_words=14,
+        load_pipeline=True,
+        accelerator="openvino_ir",
+        ov_device="auto",
+    )
+    try:
+        # Warm 1 inference outside measured loop to eliminate first-run compile overhead
+        async for _ in engine.synthesize_stream("Warmup check."):
+            pass
+        underruns = await measure_multiclause_underruns(engine)
+        assert underruns == 0
+    finally:
+        engine.close()

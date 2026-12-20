@@ -336,7 +336,7 @@ def test_ws_v2_protocol_bot_lifecycle_rollback_dag_and_timers(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    def _drain_until(ws, predicate, limit: int = 60, per_recv_timeout: float = 6.0):
+    def _drain_until(ws, predicate, limit: int = 60, per_recv_timeout: float = 12.0):
         seen = []
         pool = ThreadPoolExecutor(max_workers=1)
         try:

@@ -83,7 +83,8 @@ from services.agent_core.security import (
     verify_session_token,
 )
 from services.agent_core.synthesis.alignment_tracker import AlignmentTracker
-from services.agent_core.synthesis.kokoro_engine import KokoroEngine
+from services.agent_core.synthesis.kokoro_engine import KokoroEngine, split_streaming_clauses
+from services.agent_core.synthesis.opener_cache import CachedAudioClip, OpenerAudioCache
 from services.agent_core.synthesis.prosodic_recovery import ProsodicRecoveryEngine
 from services.agent_core.transport.audio_ring_buffer import AudioRingBuffer, FlushReceipt
 from services.agent_core.transport.datachannel_sync import DataChannelSync
@@ -160,10 +161,13 @@ class CallingAgentSession:
         use_remote_redis: bool | None = None,
         checkpoint_store: RedisCheckpointStore | None = None,
         protocol_version: str = "v1",
+        opener_cache: OpenerAudioCache | None = None,
     ) -> None:
         self.session_id = session_id
         self.config = config or load_agent_config()
         self.protocol_version = protocol_version if protocol_version == "v2" else "v1"
+        self.opener_cache = opener_cache or OpenerAudioCache()
+        self._owns_opener_cache = opener_cache is None
 
         resolved_remote_llm = self.config.reasoning.use_remote_llm if use_remote_llm is None else use_remote_llm
         resolved_remote_redis = (
@@ -269,9 +273,11 @@ class CallingAgentSession:
             voice=self.bot_fsm.persona.voice_id,
             sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
             clause_chunk_min_chars=12,
+            first_clause_max_words=self.config.runtime.tts_first_clause_max_words,
             clause_max_words=self.config.runtime.tts_clause_max_words,
             load_pipeline=self.config.runtime.enable_live_tts_load,
             accelerator=self.config.runtime.tts_accelerator,
+            ov_device=self.config.runtime.tts_ov_device,
         )
         self.alignment = AlignmentTracker(
             store=self.store,
@@ -289,6 +295,9 @@ class CallingAgentSession:
         self._active_epoch: int = 0
         self._active_cancel_event = asyncio.Event()
         self._active_generation_task: asyncio.Task[None] | None = None
+        self._active_producer_task: asyncio.Task[None] | None = None
+        self.last_cached_opener_ttfa_ms: float | None = None
+        self.last_dynamic_clause1_ttfa_ms: float | None = None
         self._partial_transcript_buf: str = ""
         self._pre_pause_partial: str = ""
         self._latest_visual: VisualCueFeatures | None = None
@@ -320,6 +329,8 @@ class CallingAgentSession:
     async def close(self) -> None:
         self._call_active = False
         await self.timers.cancel_all()
+        if self._owns_opener_cache:
+            await self.opener_cache.cancel_warmup()
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
@@ -420,9 +431,11 @@ class CallingAgentSession:
         await self.bot_fsm.transition("GREETING", "call_started", turn_id="turn_greet", audio_rms=0.16)
         await self._publish_v2_dag_snapshot()
         await self._maybe_emit_metrics_tick(force=True)
+        persona = self.bot_fsm.persona
+        cached_greeting = self.opener_cache.get(f"greeting_{persona.persona_id}", persona.voice_id)
         greeting = self.bot_fsm.greeting_line()
         coro = self._synthesize_and_stream(
-            reply_text=greeting,
+            reply_text="" if cached_greeting is not None else greeting,
             turn_t0_ns=time.perf_counter_ns(),
             dag_ms=0.0,
             ttft_ms=0.1,
@@ -430,6 +443,7 @@ class CallingAgentSession:
             is_recovery=False,
             stream_delay_ms=10.0,
             is_greeting=True,
+            opener_clip=cached_greeting,
         )
         if background_tts:
             await self.cancel_active_response()
@@ -473,6 +487,7 @@ class CallingAgentSession:
         self,
         confirmation_token: str,
         approved: bool,
+        stream_delay_ms: float = 0.0,
     ) -> Any:
         matched_intent_id: str | None = None
         for intent_id, payload in list(self._pending_confirmations.items()):
@@ -487,25 +502,66 @@ class CallingAgentSession:
         if matched_intent_id is None:
             raise ValueError("Unknown or expired confirmation_token")
 
-        res = await self.confirm_tool_execution(
-            intent_id=matched_intent_id,
-            approved=approved,
-            confirmation_token=confirmation_token,
-        )
-        self.dag.resolve_intent(matched_intent_id)
-        await self._publish_v2_dag_snapshot()
+        self._active_cancel_event.set()
+        await self.webrtc.flush_outbound_on_barge_in()
+        await self.cancel_active_response()
 
-        if self.protocol_version == "v2":
-            summary = f"Approved: {res}" if approved else "Deployment cancelled safely."
-            await self._synthesize_and_stream(
-                reply_text=sanitize_for_speech(summary),
-                turn_t0_ns=time.perf_counter_ns(),
-                dag_ms=0.0,
-                ttft_ms=0.1,
-                cache_hit=False,
-                is_recovery=False,
+        async with self._turn_lock:
+            res = await self.confirm_tool_execution(
+                intent_id=matched_intent_id,
+                approved=approved,
+                confirmation_token=confirmation_token,
             )
-        return res
+            self.dag.resolve_intent(matched_intent_id)
+            await self._publish_v2_dag_snapshot()
+
+            if self.protocol_version == "v2":
+                summary = f"Approved: {res}" if approved else "Deployment cancelled safely."
+                await self._synthesize_and_stream(
+                    reply_text=sanitize_for_speech(summary),
+                    turn_t0_ns=time.perf_counter_ns(),
+                    dag_ms=0.0,
+                    ttft_ms=0.1,
+                    cache_hit=False,
+                    is_recovery=False,
+                    stream_delay_ms=stream_delay_ms,
+                )
+            return res
+
+    def submit_tool_confirmation(
+        self,
+        confirmation_token: str,
+        approved: bool,
+        stream_delay_ms: float = 20.0,
+    ) -> asyncio.Task[Any]:
+        """Executes out-of-band tool approval asynchronously without blocking the WS loop."""
+        async def _run() -> Any:
+            try:
+                return await self.confirm_tool_execution_by_token(
+                    confirmation_token=confirmation_token,
+                    approved=approved,
+                    stream_delay_ms=stream_delay_ms,
+                )
+            except ValueError as exc:
+                await self.bus.publish_immediate(
+                    Plane.CONTROL,
+                    "v2.control.error",
+                    ControlErrorEvent(code="INVALID_PAYLOAD", detail=str(exc)),
+                )
+                return None
+
+        task = asyncio.create_task(_run(), name=f"tool-confirm-{self._turn_seq + 1}")
+        self._background_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._background_tasks.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.exception("background_tool_confirmation_failed", error=str(exc))
+
+        task.add_done_callback(_on_done)
+        return task
 
     def submit_user_utterance(
         self,
@@ -539,6 +595,13 @@ class CallingAgentSession:
 
     async def cancel_active_response(self) -> None:
         self._active_cancel_event.set()
+        if self._active_producer_task is not None and not self._active_producer_task.done():
+            self._active_producer_task.cancel()
+            try:
+                await self._active_producer_task
+            except asyncio.CancelledError:
+                pass
+            self._active_producer_task = None
         if self._active_generation_task is not None and not self._active_generation_task.done():
             self._active_generation_task.cancel()
             try:
@@ -893,6 +956,16 @@ class CallingAgentSession:
                 combined = raw_reply
             reply_text = sanitize_for_speech(combined) or combined
 
+            opener_clip: CachedAudioClip | None = None
+            if confirmation_prompts and self.protocol_version == "v2":
+                opener_clip = self.opener_cache.get("confirm_prefix", self.bot_fsm.persona.voice_id)
+            elif (
+                self.bot_fsm._barge_in_recovery_active
+                and self.protocol_version == "v2"
+                and not reply_text.lower().startswith("got it")
+            ):
+                opener_clip = self.opener_cache.get("pivot_got_it", self.bot_fsm.persona.voice_id)
+
             coro = self._synthesize_and_stream(
                 reply_text=reply_text,
                 turn_t0_ns=turn_t0,
@@ -902,6 +975,7 @@ class CallingAgentSession:
                 is_recovery=False,
                 stream_delay_ms=stream_delay_ms,
                 awaiting_confirmation=awaiting_confirmation,
+                opener_clip=opener_clip,
             )
             if background_tts:
                 await self.cancel_active_response()
@@ -1028,6 +1102,7 @@ class CallingAgentSession:
         is_greeting: bool = False,
         awaiting_confirmation: bool = False,
         auto_advance_pending: bool = True,
+        opener_clip: CachedAudioClip | None = None,
     ) -> DualHorizonState:
         self._turn_seq += 1
         turn_id = f"turn_{self._turn_seq:04d}"
@@ -1037,18 +1112,86 @@ class CallingAgentSession:
         self._active_cancel_event = asyncio.Event()
         self.agent_state = AgentSpeechState.SPEAKING
         self.store.begin_assistant_turn(turn_id)
+        self.last_cached_opener_ttfa_ms = None
+        self.last_dynamic_clause1_ttfa_ms = None
 
         first_tts_ms: float | None = None
         frame_ms = self.config.runtime.frame_duration_ms
-        pace_start = time.perf_counter()
+        pace_start: float | None = None
         pace_step = 0
 
-        async def _drain_step() -> None:
-            nonlocal pace_step
-            frame = self.ring_buffer.read_frame(frame_ms)
+        chunk_queue: asyncio.Queue[tuple[bytes, list[SpeculativeToken], float, bool, bool] | None] = (
+            asyncio.Queue(maxsize=3)
+        )
+        producer_done = asyncio.Event()
+        produced_samples = 0
+        next_word_idx = 0
+
+        if opener_clip is not None:
+            t_open0 = time.perf_counter_ns()
+            shifted = opener_clip.retime_alignments(offset_ms=0.0, start_word_idx=0)
+            produced_samples += len(opener_clip.pcm_s16le) // self.ring_buffer.bytes_per_sample
+            next_word_idx += len(shifted)
+            open_ms = (time.perf_counter_ns() - t_open0) / 1_000_000.0
+            self.last_cached_opener_ttfa_ms = round(open_ms, 3)
+            await chunk_queue.put(
+                (opener_clip.pcm_s16le, shifted, open_ms, not bool(reply_text.strip()), True)
+            )
+
+        async def _produce_dynamic() -> None:
+            nonlocal produced_samples, next_word_idx
+            try:
+                cleaned = reply_text.strip()
+                if cleaned and not self._active_cancel_event.is_set():
+                    clauses = split_streaming_clauses(
+                        cleaned,
+                        first_clause_max_words=self.tts.first_clause_max_words,
+                        clause_max_words=self.tts.clause_max_words,
+                    )
+                    for idx, clause in enumerate(clauses):
+                        if self._active_cancel_event.is_set():
+                            break
+                        clause_offset_ms = (produced_samples * 1000.0) / self.tts.sample_rate_hz
+                        pcm_bytes, alignments, _, clause_wall_ms = await self.tts.synthesize_single_clause(
+                            clause,
+                            voice=self.tts.voice,
+                            start_word_idx=next_word_idx,
+                            start_offset_ms=clause_offset_ms,
+                        )
+                        if self._active_cancel_event.is_set():
+                            break
+                        if not pcm_bytes:
+                            continue
+                        if idx == 0:
+                            self.tts.last_ttfa_ms = round(clause_wall_ms, 2)
+                            self.last_dynamic_clause1_ttfa_ms = round(clause_wall_ms, 2)
+                        produced_samples += len(pcm_bytes) // self.ring_buffer.bytes_per_sample
+                        next_word_idx += len(alignments)
+                        await chunk_queue.put(
+                            (pcm_bytes, alignments, clause_wall_ms, idx == len(clauses) - 1, False)
+                        )
+                if not self._active_cancel_event.is_set():
+                    await chunk_queue.put(None)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                producer_done.set()
+                if self._active_cancel_event.is_set() and not chunk_queue.full():
+                    try:
+                        chunk_queue.put_nowait(None)
+                    except asyncio.QueueFull:
+                        pass
+
+        self._active_producer_task = asyncio.create_task(_produce_dynamic(), name=f"tts-producer-{turn_id}")
+
+        async def _drain_step(expect_more: bool = False) -> None:
+            nonlocal pace_step, pace_start
+            frame = self.ring_buffer.read_frame(frame_ms, expect_more=expect_more)
             if not frame:
+                if expect_more and stream_delay_ms > 0:
+                    await asyncio.sleep(stream_delay_ms / 1000.0)
                 return
-            is_last = self.ring_buffer.available_bytes == 0
+            is_last = self.ring_buffer.available_bytes == 0 and not expect_more
             await self.webrtc.send_outbound_pcm(
                 frame,
                 turn_id=turn_id,
@@ -1057,27 +1200,36 @@ class CallingAgentSession:
             )
             await self.alignment.update_played_ms(self.ring_buffer.played_audio_ms)
             if stream_delay_ms > 0:
+                if pace_start is None:
+                    pace_start = time.perf_counter()
                 pace_step += 1
                 target_t = pace_start + (pace_step * stream_delay_ms) / 1000.0
                 remaining = target_t - time.perf_counter()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
 
-        async for chunk in self.tts.synthesize_stream(reply_text):
+        async def _ingest_chunk(
+            pcm_bytes: bytes,
+            alignments: list[SpeculativeToken],
+            chunk_ttfb_ms: float,
+            is_final_chunk: bool,
+            is_cached_clip: bool,
+        ) -> None:
+            nonlocal first_tts_ms
             if self._active_cancel_event.is_set():
-                break
-            pcm_arr = np.frombuffer(chunk.pcm_s16le, dtype=np.int16).astype(np.float32) / 32768.0
+                return
+            pcm_arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
             chunk_rms = float(np.sqrt(np.mean(pcm_arr**2))) if pcm_arr.size else 0.0
             if first_tts_ms is None:
-                first_tts_ms = chunk.ttfb_ms
+                first_tts_ms = chunk_ttfb_ms
                 target_state: BotLifecycleState = "GREETING" if is_greeting else "SPEAKING"
                 await self.bot_fsm.transition(
                     target_state,
-                    "tts_streaming",
+                    "cached_opener_streaming" if is_cached_clip else "tts_streaming",
                     turn_id=turn_id,
                     audio_rms=round(min(1.0, chunk_rms * 2.5), 4),
                 )
-            self.store.append_speculative_tokens(chunk.word_alignments)
+            self.store.append_speculative_tokens(alignments)
 
             if self.protocol_version == "v2":
                 await self.bus.publish_immediate(
@@ -1086,9 +1238,9 @@ class CallingAgentSession:
                     AudioTtsChunkEvent(
                         turn_id=turn_id,
                         epoch=self._active_epoch,
-                        sample_rate_hz=chunk.sample_rate_hz,
-                        pcm_b64=base64.b64encode(chunk.pcm_s16le).decode("ascii"),
-                        is_final=chunk.is_final,
+                        sample_rate_hz=self.tts.sample_rate_hz,
+                        pcm_b64=base64.b64encode(pcm_bytes).decode("ascii"),
+                        is_final=is_final_chunk,
                     ),
                 )
                 streamed_words = _tokens_to_streamed_words(self.store.snapshot().speculative_tokens)
@@ -1104,23 +1256,47 @@ class CallingAgentSession:
                         ),
                     )
 
-            # B-05 Backpressure: drain buffered frames if chunk exceeds remaining ring-buffer space
             while (
                 not self._active_cancel_event.is_set()
-                and len(chunk.pcm_s16le) > self.ring_buffer.free_bytes
+                and len(pcm_bytes) > self.ring_buffer.free_bytes
                 and self.ring_buffer.available_bytes > 0
             ):
-                await _drain_step()
+                await _drain_step(expect_more=True)
 
             if not self._active_cancel_event.is_set():
-                self.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=self._active_epoch)
+                self.ring_buffer.write_pcm(pcm_bytes, epoch=self._active_epoch)
 
-            if stream_delay_ms > 0 and self.ring_buffer.available_bytes > 0:
-                await _drain_step()
+        stream_eof = False
+        while not self._active_cancel_event.is_set():
+            while not chunk_queue.empty():
+                item = chunk_queue.get_nowait()
+                if item is None:
+                    stream_eof = True
+                else:
+                    await _ingest_chunk(*item)
 
-        # Drain remaining ring buffer frames unless cancelled by HARD_BARGE_IN
-        while not self._active_cancel_event.is_set() and self.ring_buffer.available_bytes > 0:
-            await _drain_step()
+            if not stream_eof and producer_done.is_set() and chunk_queue.empty():
+                stream_eof = True
+
+            if self.ring_buffer.available_bytes > 0:
+                await _drain_step(expect_more=not stream_eof)
+            elif stream_eof:
+                break
+            else:
+                item = await chunk_queue.get()
+                if item is None:
+                    stream_eof = True
+                else:
+                    await _ingest_chunk(*item)
+
+        if self._active_producer_task is not None:
+            if not self._active_producer_task.done() and self._active_cancel_event.is_set():
+                self._active_producer_task.cancel()
+            try:
+                await self._active_producer_task
+            except asyncio.CancelledError:
+                pass
+            self._active_producer_task = None
 
         if self._active_cancel_event.is_set():
             return self.store.snapshot()
@@ -1224,6 +1400,8 @@ class CallingAgentSession:
 
 _SESSIONS: dict[str, CallingAgentSession] = {}
 _SHARED_CHECKPOINT: RedisCheckpointStore | None = None
+_SHARED_OPENER_CACHE: OpenerAudioCache | None = None
+_WARMUP_TTS: KokoroEngine | None = None
 
 ACTIVE_SESSIONS_GAUGE = Gauge("fda_active_sessions", "Active full-duplex calling sessions")
 TURNAROUND_HIST = Histogram("fda_turnaround_ms", "End-to-end conversational turnaround ms")
@@ -1232,7 +1410,7 @@ FLUSH_HIST = Histogram("fda_barge_in_flush_ms", "Audio ring-buffer flush duratio
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _SHARED_CHECKPOINT
+    global _SHARED_CHECKPOINT, _SHARED_OPENER_CACHE, _WARMUP_TTS
     cfg = load_agent_config()
     validate_runtime_secrets(
         secret=cfg.transport.livekit_api_secret,
@@ -1246,10 +1424,31 @@ async def lifespan(_app: FastAPI):
         enable_remote=cfg.memory.enable_remote_redis,
     )
     await _SHARED_CHECKPOINT.connect()
+
+    _SHARED_OPENER_CACHE = OpenerAudioCache()
+    _warmup_registry = load_persona_registry()
+    _warmup_persona = _warmup_registry.get(cfg.runtime.default_persona_id)
+    _WARMUP_TTS = KokoroEngine(
+        voice=_warmup_persona.voice_id,
+        sample_rate_hz=cfg.runtime.outbound_sample_rate_hz,
+        first_clause_max_words=cfg.runtime.tts_first_clause_max_words,
+        clause_max_words=cfg.runtime.tts_clause_max_words,
+        load_pipeline=cfg.runtime.enable_live_tts_load,
+        accelerator=cfg.runtime.tts_accelerator,
+        ov_device=cfg.runtime.tts_ov_device,
+    )
+    _SHARED_OPENER_CACHE.start_background_warmup(_WARMUP_TTS, _warmup_registry)
+
     yield
     for sess in list(_SESSIONS.values()):
         await sess.close()
     _SESSIONS.clear()
+    if _SHARED_OPENER_CACHE is not None:
+        await _SHARED_OPENER_CACHE.cancel_warmup()
+        _SHARED_OPENER_CACHE = None
+    if _WARMUP_TTS is not None:
+        _WARMUP_TTS.close()
+        _WARMUP_TTS = None
     if _SHARED_CHECKPOINT is not None:
         await _SHARED_CHECKPOINT.close()
         _SHARED_CHECKPOINT = None
@@ -1279,6 +1478,10 @@ async def health() -> dict[str, Any]:
         "video_arbitration": cfg.runtime.enable_video_arbitration,
         "active_sessions": len(_SESSIONS),
         "livekit_sdk_installed": any(s.webrtc.livekit_available for s in _SESSIONS.values()),
+        "opener_cache_clips": _SHARED_OPENER_CACHE.size if _SHARED_OPENER_CACHE else 0,
+        "default_greeting_cached": bool(
+            _SHARED_OPENER_CACHE is not None and _SHARED_OPENER_CACHE.get("greeting_aria_ops", "af_heart") is not None
+        ),
     }
 
 
@@ -1329,6 +1532,7 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
         config=cfg,
         checkpoint_store=_SHARED_CHECKPOINT,
         protocol_version=protocol,
+        opener_cache=_SHARED_OPENER_CACHE,
     )
     await websocket.accept()
     _SESSIONS[session.session_id] = session
@@ -1375,11 +1579,17 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
                         )
                         await session._maybe_emit_metrics_tick()
                     elif ctype == "audio.playback_ack":
-                        await session.alignment.on_client_playback_ack(cmd.played_audio_ms)
+                        if (
+                            cmd.turn_id
+                            and cmd.turn_id == (session._active_turn_id or "")
+                            and session.agent_state == AgentSpeechState.SPEAKING
+                        ):
+                            await session.alignment.on_client_playback_ack(cmd.played_audio_ms)
                     elif ctype == "control.confirm_tool_execution":
-                        await session.confirm_tool_execution_by_token(
+                        session.submit_tool_confirmation(
                             confirmation_token=cmd.confirmation_token,
                             approved=cmd.approved,
+                            stream_delay_ms=20.0,
                         )
                     elif ctype == "control.bot_config_update":
                         await session.apply_bot_config_v2(
@@ -1405,7 +1615,7 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
                         session.submit_user_utterance(
                             utterance=cmd.text,
                             is_post_pause_continuation=cmd.is_post_pause,
-                            stream_delay_ms=10.0,
+                            stream_delay_ms=20.0,
                         )
                 except (json.JSONDecodeError, ValidationError, ValueError, KeyError, binascii.Error) as exc:
                     err = ControlErrorEvent(code="INVALID_PAYLOAD", detail=str(exc))
@@ -1492,7 +1702,7 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
                     await websocket.send_text(
                         json.dumps({"event_type": "ERROR", "code": "INVALID_PAYLOAD", "detail": str(exc)})
                     )
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):
         logger.info("ws_client_disconnected", session_id=session.session_id)
     finally:
         session.datachannel.unregister_sink("ws_client")

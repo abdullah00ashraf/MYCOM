@@ -29,7 +29,9 @@ class RuntimeSettings(BaseModel):
     enable_live_asr_load: bool = False
     enable_live_tts_load: bool = False
     tts_accelerator: Literal["auto", "cpu_mt", "directml", "openvino_ir"] = "auto"
-    tts_clause_max_words: int = Field(default=6, ge=4, le=30)
+    tts_ov_device: Literal["auto", "cpu", "gpu"] = "auto"
+    tts_first_clause_max_words: int = Field(default=5, ge=3, le=10)
+    tts_clause_max_words: int = Field(default=14, ge=4, le=30)
     default_persona_id: str = "aria_ops"
 
 
@@ -39,7 +41,7 @@ class TransportSettings(BaseModel):
     livekit_url: str = "ws://localhost:7880"
     livekit_api_key: str = "devkey"
     livekit_api_secret: str = "secret_replace_in_prod"
-    ring_buffer_capacity_ms: int = Field(default=4000, ge=200)
+    ring_buffer_capacity_ms: int = Field(default=8000, ge=200)
     flush_target_ms: float = Field(default=15.0, gt=0.0)
     jitter_buffer_compensation_ms: float = Field(default=45.0, ge=0.0)
     aec_enabled: bool = True
@@ -206,6 +208,10 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
     )
     if "TTS_ACCELERATOR" in os.environ:
         runtime_raw["tts_accelerator"] = os.getenv("TTS_ACCELERATOR", "auto").strip().lower()
+    if "TTS_OV_DEVICE" in os.environ:
+        runtime_raw["tts_ov_device"] = os.getenv("TTS_OV_DEVICE", "auto").strip().lower()
+    if "TTS_FIRST_CLAUSE_MAX_WORDS" in os.environ:
+        runtime_raw["tts_first_clause_max_words"] = int(os.environ["TTS_FIRST_CLAUSE_MAX_WORDS"])
     if "TTS_CLAUSE_MAX_WORDS" in os.environ:
         runtime_raw["tts_clause_max_words"] = int(os.environ["TTS_CLAUSE_MAX_WORDS"])
     if "BOT_PERSONA_ID" in os.environ:

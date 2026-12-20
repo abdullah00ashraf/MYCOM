@@ -25,7 +25,69 @@ HAS_PYKOKORO = importlib.util.find_spec("pykokoro") is not None
 HAS_OPENVINO = importlib.util.find_spec("openvino") is not None
 
 
-def split_clauses(text: str, min_chars: int = 12, max_words: int = 10) -> list[str]:
+_DANGLING_TAIL_WORDS = frozenset(
+    {"the", "a", "an", "to", "for", "of", "in", "on", "at", "by", "with", "and", "or", "your", "my", "its", "their"}
+)
+
+
+def _split_chunk_bounded(text: str, max_words: int, avoid_dangling_tail: bool = False) -> tuple[str, str]:
+    """Extracts a natural head clause up to `max_words` from `text` and returns `(head, remainder)`."""
+    words = [w for w in text.strip().split() if w]
+    if not words:
+        return "", ""
+    if len(words) <= max_words:
+        return " ".join(words), ""
+
+    # Prefer natural punctuation boundary inside [2 .. max_words]
+    for i in range(1, min(len(words), max_words)):
+        if words[i].endswith((",", ";", ":", ".", "?", "!", "—", "-")):
+            return " ".join(words[: i + 1]), " ".join(words[i + 1 :])
+
+    cut = max_words
+    if avoid_dangling_tail and cut >= 4:
+        tail = words[cut - 1].lower().rstrip(",.;:!?")
+        if tail in _DANGLING_TAIL_WORDS:
+            cut -= 1
+    return " ".join(words[:cut]), " ".join(words[cut:])
+
+
+def split_streaming_clauses(
+    text: str,
+    first_clause_max_words: int = 5,
+    second_clause_max_words: int = 5,
+    clause_max_words: int = 14,
+) -> list[str]:
+    """Asymmetric progressive clause splitter minimizing TTFA on Clause 1 with 0-underrun ramp.
+
+    Clause 1 emits in [4..first_clause_max_words] words (avoiding dangling articles/prepositions).
+    Clause 2 scales to `second_clause_max_words` (`~8` words) while Clause 1 drains,
+    and Clause 3+ batches up to `clause_max_words` (`~14` words) for peak sustained RTF.
+    """
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    if not cleaned:
+        return []
+
+    clauses: list[str] = []
+    head, rem = _split_chunk_bounded(cleaned, max(3, first_clause_max_words), avoid_dangling_tail=True)
+    if head:
+        clauses.append(head)
+
+    if rem:
+        clause2_parts = [p.strip() for p in re.split(r"(?<=[.!?;,:])\s+", rem) if p.strip()]
+        if clause2_parts and len(clause2_parts[0].split()) <= second_clause_max_words:
+            c2 = clause2_parts[0]
+            rest_text = " ".join(clause2_parts[1:])
+        else:
+            c2, rest_text = _split_chunk_bounded(rem, max(4, second_clause_max_words), avoid_dangling_tail=True)
+        if c2:
+            clauses.append(c2)
+        if rest_text:
+            clauses.extend(split_clauses(rest_text, min_chars=18, max_words=max(6, clause_max_words)))
+
+    return clauses
+
+
+def split_clauses(text: str, min_chars: int = 12, max_words: int = 14) -> list[str]:
     """Micro-chunks text at clause boundaries so streaming TTS achieves low TTFA."""
     parts = [p.strip() for p in re.split(r"(?<=[.!?;,:])\s+", text.strip()) if p.strip()]
     if not parts:
@@ -135,21 +197,26 @@ class KokoroEngine(BaseStreamingTTS):
         voice: str = "af_heart",
         sample_rate_hz: int = 24000,
         clause_chunk_min_chars: int = 12,
-        clause_max_words: int = 6,
+        first_clause_max_words: int = 5,
+        clause_max_words: int = 14,
         load_pipeline: bool = False,
         model_quality: str = "q8",
         cache_dir: str | Path | None = None,
         accelerator: str = "auto",
+        ov_device: str = "auto",
         ov_cache_dir: str | Path | None = None,
     ) -> None:
         self.voice = voice
         self.sample_rate_hz = sample_rate_hz
         self.clause_chunk_min_chars = clause_chunk_min_chars
-        self.clause_max_words = clause_max_words
+        self.first_clause_max_words = max(3, first_clause_max_words)
+        self.clause_max_words = max(self.first_clause_max_words, clause_max_words)
         self.model_quality = model_quality
         self.cache_dir = Path(cache_dir) if cache_dir is not None else DEFAULT_PYKOKORO_CACHE
         self.ov_cache_dir = Path(ov_cache_dir) if ov_cache_dir is not None else DEFAULT_OV_KOKORO_CACHE
         self.accelerator = accelerator
+        self.ov_device = ov_device.lower()
+        self.ov_device_active = "none"
         self.backend_name = "phonetic_dsp"
         self.last_rtf: float = 0.0
         self.last_ttfa_ms: float = 0.0
@@ -214,8 +281,27 @@ class KokoroEngine(BaseStreamingTTS):
             from pykokoro.prepared_g2p import PreparedG2PAdapter  # type: ignore[import-not-found]
 
             core = ov.Core()
-            ov_cfg: dict[str, str] = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_NUM_THREADS": "2"}
-            compiled = core.compile_model(str(xml_path), "CPU", ov_cfg)
+            # Based on empirical Iris Xe vs CPU P-core parity benchmark, "auto" locks CPU (2 threads)
+            target_dev = "GPU" if self.ov_device == "gpu" and "GPU" in core.available_devices else "CPU"
+            ov_cfg: dict[str, str] = (
+                {}
+                if target_dev == "GPU"
+                else {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_NUM_THREADS": "2"}
+            )
+            try:
+                compiled = core.compile_model(str(xml_path), target_dev, ov_cfg)
+            except Exception as gpu_exc:
+                if target_dev == "GPU":
+                    logger.warning("openvino_gpu_fallback_to_cpu", error=str(gpu_exc))
+                    target_dev = "CPU"
+                    compiled = core.compile_model(
+                        str(xml_path),
+                        "CPU",
+                        {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_NUM_THREADS": "2"},
+                    )
+                else:
+                    raise
+
             has_espeak_loader = importlib.util.find_spec("espeakng_loader") is not None
             g2p_cfg = SynthesisConfig(
                 voice=self.voice,
@@ -225,8 +311,14 @@ class KokoroEngine(BaseStreamingTTS):
             self._ov_g2p = PreparedG2PAdapter()
             self._ov_g2p_cfg = g2p_cfg
             self._load_ov_voice(self.voice)
-            self.backend_name = "openvino_ir"
-            logger.info("openvino_kokoro_loaded", voice=self.voice, cache=str(self.ov_cache_dir))
+            self.ov_device_active = target_dev
+            self.backend_name = "openvino_ir" if target_dev == "CPU" else "openvino_ir_gpu"
+            logger.info(
+                "openvino_kokoro_loaded",
+                voice=self.voice,
+                device=target_dev,
+                cache=str(self.ov_cache_dir),
+            )
         except Exception as exc:
             logger.warning("openvino_kokoro_load_failed", error=str(exc))
             self._ov_compiled = None
@@ -263,68 +355,92 @@ class KokoroEngine(BaseStreamingTTS):
             self._pykokoro_synth = None
         self._ov_compiled = None
 
+    async def synthesize_single_clause(
+        self,
+        text: str,
+        voice: str | None = None,
+        start_word_idx: int = 0,
+        start_offset_ms: float = 0.0,
+    ) -> tuple[bytes, list[SpeculativeToken], float, float]:
+        """Synthesizes a single clause cleanly, returning `(pcm_bytes, alignments, end_ms, wall_ms)`."""
+        words = [w for w in text.split() if w]
+        if not words:
+            return b"", [], start_offset_ms, 0.0
+
+        active_voice = voice or self.voice
+        t0 = time.perf_counter_ns()
+        if self._ov_compiled is not None:
+            pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
+                self._synth_openvino_ir,
+                text,
+                words,
+                start_word_idx,
+                start_offset_ms,
+                active_voice,
+            )
+        elif self._pykokoro_synth is not None:
+            pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
+                self._synth_pykokoro,
+                text,
+                words,
+                start_word_idx,
+                start_offset_ms,
+                active_voice,
+            )
+        elif self._pipeline is not None:
+            pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
+                self._synth_kokoro,
+                text,
+                words,
+                start_word_idx,
+                start_offset_ms,
+                active_voice,
+            )
+        else:
+            pcm_bytes, alignments, next_cursor_ms = self._synth_phonetic_pcm(
+                words,
+                start_word_idx,
+                start_offset_ms,
+            )
+
+        wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        audio_ms = (len(pcm_bytes) / 2.0 / self.sample_rate_hz) * 1000.0
+        if wall_ms > 0.0 and audio_ms > 0.0:
+            self.last_rtf = round(audio_ms / wall_ms, 3)
+        return pcm_bytes, alignments, next_cursor_ms, wall_ms
+
     async def synthesize_stream(
         self,
         text: str,
         start_word_idx: int = 0,
         start_offset_ms: float = 0.0,
     ) -> AsyncIterator[SynthesizedChunk]:
-        clauses = split_clauses(
+        clauses = split_streaming_clauses(
             text,
-            min_chars=self.clause_chunk_min_chars,
-            max_words=self.clause_max_words,
+            first_clause_max_words=self.first_clause_max_words,
+            clause_max_words=self.clause_max_words,
         )
         if not clauses:
             return
 
         word_idx = start_word_idx
-        cursor_ms = start_offset_ms
+        emitted_samples = 0
 
         for idx, clause in enumerate(clauses):
-            t0 = time.perf_counter_ns()
-            words = [w for w in clause.split() if w]
-            if not words:
+            clause_offset_ms = start_offset_ms + (emitted_samples * 1000.0) / self.sample_rate_hz
+            pcm_bytes, alignments, _, ttfb_ms = await self.synthesize_single_clause(
+                clause,
+                voice=self.voice,
+                start_word_idx=word_idx,
+                start_offset_ms=clause_offset_ms,
+            )
+            if not pcm_bytes:
                 continue
 
-            if self._ov_compiled is not None:
-                pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
-                    self._synth_openvino_ir,
-                    clause,
-                    words,
-                    word_idx,
-                    cursor_ms,
-                )
-            elif self._pykokoro_synth is not None:
-                pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
-                    self._synth_pykokoro,
-                    clause,
-                    words,
-                    word_idx,
-                    cursor_ms,
-                )
-            elif self._pipeline is not None:
-                pcm_bytes, alignments, next_cursor_ms = await asyncio.to_thread(
-                    self._synth_kokoro,
-                    clause,
-                    words,
-                    word_idx,
-                    cursor_ms,
-                )
-            else:
-                pcm_bytes, alignments, next_cursor_ms = self._synth_phonetic_pcm(
-                    words,
-                    word_idx,
-                    cursor_ms,
-                )
-
-            ttfb_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-            audio_ms = (len(pcm_bytes) / 2.0 / self.sample_rate_hz) * 1000.0
-            if ttfb_ms > 0.0 and audio_ms > 0.0:
-                self.last_rtf = round(audio_ms / ttfb_ms, 3)
             if idx == 0:
                 self.last_ttfa_ms = round(ttfb_ms, 2)
-            word_idx += len(words)
-            cursor_ms = next_cursor_ms
+            emitted_samples += len(pcm_bytes) // 2
+            word_idx += len(alignments)
 
             yield SynthesizedChunk(
                 pcm_s16le=pcm_bytes,
@@ -340,27 +456,30 @@ class KokoroEngine(BaseStreamingTTS):
         words: list[str],
         start_word_idx: int,
         start_offset_ms: float,
+        voice_id: str | None = None,
     ) -> tuple[bytes, list[SpeculativeToken], float]:
         assert self._ov_compiled is not None and self._ov_g2p is not None and self._ov_g2p_cfg is not None
         from pykokoro.synthesis_types import SynthesisSegment  # type: ignore[import-not-found]
 
         self._segment_seq += 1
-        lang = "en-gb" if self.voice.startswith(("bf_", "bm_")) else "en-us"
+        active_voice = voice_id or self.voice
+        lang = "en-gb" if active_voice.startswith(("bf_", "bm_")) else "en-us"
         segment = SynthesisSegment(
             id=f"seg_{self._segment_seq:05d}",
             text=clause,
             language=lang,
-            voice=self.voice,
+            voice=active_voice,
         )
         prep = self._ov_g2p.phonemize(segment, self._ov_g2p_cfg)
-        voices = self._load_ov_voice(self.voice)
+        voices = self._load_ov_voice(active_voice)
         max_tokens = min(508, max(2, voices.shape[0] - 2))
         ids = list(prep.token_ids)[:max_tokens]
         if not ids:
             return self._synth_phonetic_pcm(words, start_word_idx, start_offset_ms)
 
         ref_s = voices[min(len(ids), voices.shape[0] - 1)]
-        res = self._ov_compiled(
+        req = self._ov_compiled.create_infer_request()
+        res = req.infer(
             {
                 "input_ids": np.array([[0, *ids, 0]], dtype=np.int64),
                 "ref_s": np.asarray(ref_s, dtype=np.float32),
@@ -447,16 +566,18 @@ class KokoroEngine(BaseStreamingTTS):
         words: list[str],
         start_word_idx: int,
         start_offset_ms: float,
+        voice_id: str | None = None,
     ) -> tuple[bytes, list[SpeculativeToken], float]:
         assert self._pykokoro_synth is not None
         from pykokoro.synthesis_types import SynthesisSegment  # type: ignore[import-not-found]
 
         self._segment_seq += 1
+        active_voice = voice_id or self.voice
         segment = SynthesisSegment(
             id=f"seg_{self._segment_seq:05d}",
             text=clause,
-            language="en-us",
-            voice=self.voice,
+            language="en-gb" if active_voice.startswith(("bf_", "bm_")) else "en-us",
+            voice=active_voice,
         )
         rendered = self._pykokoro_synth.synthesize(segment)
         waveform = np.asarray(rendered.audio, dtype=np.float32)
@@ -546,13 +667,14 @@ class KokoroEngine(BaseStreamingTTS):
         words: list[str],
         start_word_idx: int,
         start_offset_ms: float,
+        voice_id: str | None = None,
     ) -> tuple[bytes, list[SpeculativeToken], float]:
         assert self._pipeline is not None
         chunks: list[np.ndarray] = []
         token_timings: list[tuple[str, float, float]] = []
         chunk_offset_ms = start_offset_ms
 
-        for result in self._pipeline(clause, voice=self.voice):
+        for result in self._pipeline(clause, voice=voice_id or self.voice):
             # Support both kokoro>=0.9 Result objects (.audio, .tokens) and 3-tuples
             audio_arr = getattr(result, "audio", None)
             if audio_arr is None and isinstance(result, tuple) and len(result) >= 3:
