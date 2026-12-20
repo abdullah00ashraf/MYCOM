@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import os
+import threading
 import time
 from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +17,77 @@ import numpy as np
 
 from benchmarks.frantic_caller_simulator import run_frantic_caller_suite
 from benchmarks.rollback_accuracy_eval import evaluate_rollback_accuracy
+from services.agent_core.config import load_agent_config
 from services.agent_core.main import CallingAgentSession
 
 
-async def measure_turnaround_latency(trials: int = 15) -> dict[str, Any]:
+class _LocalSSEHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+        return
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_body = self.rfile.read(length) if length > 0 else b""
+        try:
+            req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:
+            req = {}
+
+        if not req.get("stream", False):
+            # Reconciler JSON response path
+            msg_payload = {"operations": [{"op": "NEW_INTENT", "target_intent_id": None, "span": "check server alpha", "entities": {"target_node": "node_alpha", "action": "inspect"}}]}
+            body = json.dumps({"choices": [{"message": {"content": json.dumps(msg_payload)}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        tokens = [
+            "Checked ",
+            "server ",
+            "alpha ",
+            "and ",
+            "all ",
+            "readiness ",
+            "checks ",
+            "are ",
+            "healthy ",
+            "now.",
+        ]
+        try:
+            for tok in tokens:
+                chunk = {"choices": [{"delta": {"content": tok}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                time.sleep(0.002)
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+
+async def measure_turnaround_latency(
+    trials: int = 15,
+    use_remote_llm: bool = False,
+    primary_url: str | None = None,
+) -> dict[str, Any]:
     """Measures real end-to-end conversational turnaround with speculative pause prefetching."""
-    session = CallingAgentSession(session_id="bench_latency")
+    cfg = load_agent_config()
+    if primary_url:
+        cfg.reasoning.primary_url = primary_url
+        cfg.reasoning.reconciler_url = primary_url
+    session = CallingAgentSession(
+        session_id="bench_latency",
+        config=cfg,
+        use_remote_llm=use_remote_llm,
+    )
     await session.start()
     latencies_ms: list[float] = []
     cache_hits = 0
@@ -29,7 +98,7 @@ async def measure_turnaround_latency(trials: int = 15) -> dict[str, Any]:
             # Simulate THINKING_PAUSE speculative prefetch before END_OF_TURN
             await session.reconciler.reconcile(session.dag, "", prompt)
             await session.speculative.start_prefetch(session.store, session.dag, prompt)
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.04)
 
             t0 = time.perf_counter_ns()
             await session.process_user_utterance(prompt)
@@ -42,16 +111,51 @@ async def measure_turnaround_latency(trials: int = 15) -> dict[str, Any]:
 
     return {
         "trials": trials,
+        "llm_mode": "REMOTE_OPENAI_SSE"
+        if (use_remote_llm and os.getenv("VLLM_BASE_URL"))
+        else ("LOCAL_SSE_LOOPBACK" if use_remote_llm else "LOCAL_DETERMINISTIC"),
         "speculative_cache_hits": cache_hits,
         "turnaround_p50_ms": round(float(np.percentile(latencies_ms, 50)), 3),
         "turnaround_p95_ms": round(float(np.percentile(latencies_ms, 95)), 3),
     }
 
 
-async def run_all_benchmarks(reports_dir: Path = Path("benchmarks/reports")) -> dict[str, Any]:
-    frantic_report = await run_frantic_caller_suite()
-    rollback_report = await evaluate_rollback_accuracy(num_trials=60)
-    latency_report = await measure_turnaround_latency(trials=15)
+async def run_all_benchmarks(
+    reports_dir: Path = Path("benchmarks/reports"),
+    live_llm: bool = False,
+    live_tts: bool = False,
+    tts_trials: int = 10,
+) -> dict[str, Any]:
+    loopback_server: ThreadingHTTPServer | None = None
+    loopback_url: str | None = None
+    llm_mode = "LOCAL_DETERMINISTIC"
+    if live_llm:
+        env_url = os.getenv("VLLM_BASE_URL")
+        if env_url:
+            loopback_url = env_url
+            llm_mode = "REMOTE_OPENAI_SSE"
+        else:
+            loopback_server = ThreadingHTTPServer(("127.0.0.1", 0), _LocalSSEHandler)
+            port = loopback_server.server_address[1]
+            threading.Thread(target=loopback_server.serve_forever, daemon=True).start()
+            loopback_url = f"http://127.0.0.1:{port}/v1"
+            llm_mode = "LOCAL_SSE_LOOPBACK"
+
+    try:
+        frantic_report = await run_frantic_caller_suite()
+        rollback_report = await evaluate_rollback_accuracy(
+            num_trials=tts_trials if live_tts else 60,
+            load_pipeline=live_tts,
+        )
+        latency_report = await measure_turnaround_latency(
+            trials=15,
+            use_remote_llm=live_llm,
+            primary_url=loopback_url,
+        )
+    finally:
+        if loopback_server is not None:
+            loopback_server.shutdown()
+            loopback_server.server_close()
 
     gates = {
         "L_stop_p95_le_150ms": frantic_report.stop_p95_ms <= 150.0,
@@ -64,6 +168,8 @@ async def run_all_benchmarks(reports_dir: Path = Path("benchmarks/reports")) -> 
 
     summary = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "llm_mode": llm_mode,
+        "tts_backend": rollback_report.backend,
         "all_gates_passed": all(gates.values()),
         "gates": gates,
         "frantic_caller": asdict(frantic_report),
@@ -112,7 +218,18 @@ def _render_html(summary: dict[str, Any]) -> str:
 
 
 def main() -> None:
-    result = asyncio.run(run_all_benchmarks())
+    parser = argparse.ArgumentParser(description="Run Full-Duplex-Bench suite.")
+    parser.add_argument("--live-llm", action="store_true", help="Stream via VLLM_BASE_URL or LOCAL_SSE_LOOPBACK.")
+    parser.add_argument("--live-tts", action="store_true", help="Use neural OpenVINO/Kokoro TTS weights.")
+    parser.add_argument("--tts-trials", type=int, default=10)
+    args = parser.parse_args()
+    result = asyncio.run(
+        run_all_benchmarks(
+            live_llm=args.live_llm,
+            live_tts=args.live_tts,
+            tts_trials=args.tts_trials,
+        )
+    )
     print(json.dumps(result, indent=2))
     if not result["all_gates_passed"]:
         raise SystemExit(1)

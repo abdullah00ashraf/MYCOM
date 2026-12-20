@@ -28,10 +28,20 @@ class DataChannelSync:
         "control.barge_in_flush",
         "control.confirmation_required",
         "control.ice_state",
+        "bot.state_changed",
+        "v2.transcript.word_stream",
+        "v2.transcript.rollback_applied",
+        "v2.intent.dag_snapshot",
+        "v2.control.confirmation_required",
+        "v2.control.barge_in_flush",
+        "v2.telemetry.metrics_tick",
+        "v2.audio.tts_chunk",
+        "v2.control.error",
     )
 
-    def __init__(self, event_bus: EventBus) -> None:
+    def __init__(self, event_bus: EventBus, protocol_version: str = "v1") -> None:
         self._bus = event_bus
+        self.protocol_version = protocol_version
         self._sinks: dict[str, SenderCallback] = {}
         self._unsubscribers: list[Callable[[], None]] = []
         self._history: list[str] = []
@@ -40,7 +50,19 @@ class DataChannelSync:
     def attach(self) -> None:
         if self._unsubscribers:
             return
-        for topic in self.TELEMETRY_TOPICS:
+        if self.protocol_version == "v2":
+            topics = tuple(
+                t
+                for t in self.TELEMETRY_TOPICS
+                if t.startswith("v2.") or t == "bot.state_changed"
+            )
+        else:
+            topics = tuple(
+                t
+                for t in self.TELEMETRY_TOPICS
+                if not t.startswith("v2.") and t != "bot.state_changed"
+            )
+        for topic in topics:
             self._unsubscribers.append(self._bus.subscribe(topic, self._on_event))
 
     def detach(self) -> None:

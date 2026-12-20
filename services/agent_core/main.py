@@ -20,12 +20,36 @@ from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocke
 from fastapi.middleware.cors import CORSMiddleware
 from prometheus_client import CONTENT_TYPE_LATEST, Gauge, Histogram, generate_latest
 
+from pydantic import ValidationError
+
 from services.agent_core.arbitrator.decision_fusion import DecisionFusion
 from services.agent_core.arbitrator.eou_classifier import EOUClassifier
 from services.agent_core.arbitrator.prosody_analyzer import ProsodyAnalyzer
 from services.agent_core.arbitrator.vad_engine import VADEngine
 from services.agent_core.arbitrator.visual_cues import VisualCueFeatures, VisualCuesExtractor
+from services.agent_core.bot import (
+    BotStateMachine,
+    PersonaRegistry,
+    ProactiveTimers,
+    load_persona_registry,
+    sanitize_for_speech,
+    sensitivity_to_barge_threshold,
+)
 from services.agent_core.config import AgentConfig, load_agent_config
+from services.agent_core.contracts.protocol_v2 import (
+    AudioTtsChunkEvent,
+    BotLifecycleState,
+    ControlBargeInFlushEvent,
+    ControlConfirmationRequiredEvent,
+    ControlErrorEvent,
+    IntentDagSnapshotEvent,
+    ProtocolIntentNode,
+    StreamedWord,
+    TelemetryMetricsTickEvent,
+    TranscriptRollbackAppliedEvent,
+    TranscriptWordStreamEvent,
+    parse_client_envelope,
+)
 from services.agent_core.event_bus import EventBus, Plane
 from services.agent_core.memory.dual_horizon_store import DualHorizonStore
 from services.agent_core.memory.intent_dag import IntentDAGManager
@@ -42,8 +66,12 @@ from services.agent_core.schemas import (
     ActionDirective,
     AgentSpeechState,
     DualHorizonState,
+    EpisodicIntentDAG,
     GenerationState,
+    IntentNode,
+    IntentStatus,
     LatencyTelemetry,
+    SpeculativeToken,
     TurnArbitrationDecision,
     TurnClassification,
 )
@@ -65,6 +93,62 @@ from services.agent_core.transport.webrtc_session import WebRTCSession
 logger = structlog.get_logger(__name__)
 
 
+def _to_v2_dag_snapshot(snapshot: EpisodicIntentDAG) -> IntentDagSnapshotEvent:
+    nodes = [
+        ProtocolIntentNode(
+            intent_id=n.intent_id,
+            utterance_span=n.utterance_span,
+            status=n.status.value,  # type: ignore[arg-type]
+            entities=dict(n.entities),
+            updated_at_ms=n.timestamp_ms,
+            superseded_by=n.superseded_by,
+            depends_on=list(n.depends_on),
+        )
+        for n in snapshot.nodes
+    ]
+    active_node = next((n for n in snapshot.nodes if n.status == IntentStatus.ACTIVE), None)
+    queued_count = sum(1 for n in snapshot.nodes if n.status == IntentStatus.PENDING)
+    return IntentDagSnapshotEvent(
+        nodes=nodes,
+        active_intent_id=active_node.intent_id if active_node else None,
+        queued_count=queued_count,
+    )
+
+
+def _tokens_to_streamed_words(
+    tokens: list[SpeculativeToken],
+    *,
+    force_spoken: bool = False,
+) -> list[StreamedWord]:
+    words: list[StreamedWord] = []
+    for tok in tokens:
+        w = tok.word.strip()
+        if not w:
+            continue
+        status = "spoken" if (force_spoken or tok.committed) else "speculative"
+        words.append(
+            StreamedWord(
+                word=w,
+                start_ms=tok.start_ms,
+                end_ms=tok.end_ms,
+                status=status,
+            )
+        )
+    return words
+
+
+def _text_to_streamed_words(text: str) -> list[StreamedWord]:
+    words: list[StreamedWord] = []
+    cursor = 0.0
+    for raw in text.split():
+        w = raw.strip()
+        if not w:
+            continue
+        words.append(StreamedWord(word=w, start_ms=cursor, end_ms=cursor + 120.0, status="spoken"))
+        cursor += 120.0
+    return words
+
+
 class CallingAgentSession:
     """Self-contained full-duplex calling session unifying Layers 1 through 5."""
 
@@ -75,9 +159,11 @@ class CallingAgentSession:
         use_remote_llm: bool | None = None,
         use_remote_redis: bool | None = None,
         checkpoint_store: RedisCheckpointStore | None = None,
+        protocol_version: str = "v1",
     ) -> None:
         self.session_id = session_id
         self.config = config or load_agent_config()
+        self.protocol_version = protocol_version if protocol_version == "v2" else "v1"
 
         resolved_remote_llm = self.config.reasoning.use_remote_llm if use_remote_llm is None else use_remote_llm
         resolved_remote_redis = (
@@ -85,6 +171,14 @@ class CallingAgentSession:
         )
 
         self.bus = EventBus()
+        self.personas: PersonaRegistry = load_persona_registry()
+        self.bot_fsm = BotStateMachine(
+            event_bus=self.bus,
+            registry=self.personas,
+            persona_id=self.config.runtime.default_persona_id,
+        )
+        self.timers = ProactiveTimers()
+
         self.ring_buffer = AudioRingBuffer(
             sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
             channels=self.config.runtime.channels,
@@ -101,7 +195,7 @@ class CallingAgentSession:
             idle_fps=self.config.runtime.video_idle_fps,
             active_fps=self.config.runtime.video_burst_fps,
         )
-        self.datachannel = DataChannelSync(self.bus)
+        self.datachannel = DataChannelSync(self.bus, protocol_version=self.protocol_version)
 
         # Layer 2 Arbitrator
         self.vad = VADEngine(
@@ -118,6 +212,9 @@ class CallingAgentSession:
         self.visual_cues = VisualCuesExtractor(fps=float(self.config.runtime.video_sample_fps))
         self.eou = EOUClassifier()
         self.fusion = DecisionFusion(settings=self.config.arbitrator, eou_classifier=self.eou)
+        self.fusion.settings.interrupt_score.theta_hard_barge_in = sensitivity_to_barge_threshold(
+            self.bot_fsm.persona.interruption_sensitivity
+        )
 
         # Layer 3A Perception
         self.asr = WhisperStreamingASR(
@@ -151,12 +248,13 @@ class CallingAgentSession:
 
         # Layer 3B Reasoning
         self.llm = StreamingLLMClient(
-            base_url=self.config.reasoning.primary_url,
+            base_url=os.getenv("VLLM_BASE_URL") or self.config.reasoning.primary_url,
             model=self.config.reasoning.primary_model,
             timeout_sec=self.config.reasoning.llm_timeout_sec,
             max_tokens=self.config.reasoning.max_tokens,
             temperature=self.config.reasoning.temperature,
             use_remote=resolved_remote_llm,
+            api_key=os.getenv("LLM_API_KEY"),
         )
         self.prompt_assembler = PromptAssembler()
         self.speculative = SpeculativeManager(
@@ -168,8 +266,12 @@ class CallingAgentSession:
 
         # Layer 5 Synthesis
         self.tts = KokoroEngine(
+            voice=self.bot_fsm.persona.voice_id,
             sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
+            clause_chunk_min_chars=12,
+            clause_max_words=self.config.runtime.tts_clause_max_words,
             load_pipeline=self.config.runtime.enable_live_tts_load,
+            accelerator=self.config.runtime.tts_accelerator,
         )
         self.alignment = AlignmentTracker(
             store=self.store,
@@ -192,6 +294,13 @@ class CallingAgentSession:
         self._latest_visual: VisualCueFeatures | None = None
         self._last_decision: TurnArbitrationDecision | None = None
         self._last_latency = LatencyTelemetry(timestamp_ms=int(time.time() * 1000))
+        self._muted = False
+        self._call_active = False
+        self._last_metrics_tick_ms = 0.0
+        self._latest_vad_prob = 0.0
+        self._latest_eou_score = 0.0
+        self._latest_interrupt_score = 0.0
+        self._ws_rtt_ms = 0.0
 
     async def start(self) -> None:
         self.datachannel.attach()
@@ -209,6 +318,8 @@ class CallingAgentSession:
         return False
 
     async def close(self) -> None:
+        self._call_active = False
+        await self.timers.cancel_all()
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
@@ -219,11 +330,182 @@ class CallingAgentSession:
         await self.speculative.cancel_prefetch()
         await self.tools.cancel_all()
         await self.webrtc.disconnect()
+        await self.reconciler.close()
+        await self.llm.close()
         await self.checkpoint.close()
         self.tts.close()
         self.visual_cues.close()
         self.datachannel.detach()
         await self.bus.stop()
+
+    async def _publish_v2_dag_snapshot(self) -> None:
+        await self.bus.publish_immediate(Plane.DATA, "v2.intent.dag_snapshot", _to_v2_dag_snapshot(self.dag.snapshot()))
+
+    async def _maybe_emit_metrics_tick(self, force: bool = False) -> None:
+        if self.protocol_version != "v2":
+            return
+        now_ms = time.monotonic() * 1000.0
+        if not force and (now_ms - self._last_metrics_tick_ms) < 250.0:
+            return
+        self._last_metrics_tick_ms = now_ms
+
+        fill_ms = (
+            (self.ring_buffer.available_bytes / max(1, self.ring_buffer.bytes_per_sample))
+            / max(1, self.ring_buffer.sample_rate_hz)
+        ) * 1000.0
+        ice_state = (
+            "connected"
+            if (self.webrtc._livekit_room is not None and self.webrtc.is_connected)
+            else ("local_ws" if self.webrtc.is_connected else "disconnected")
+        )
+        tick = TelemetryMetricsTickEvent(
+            vad_prob=round(max(0.0, min(1.0, self._latest_vad_prob)), 4),
+            eou_score=round(self._latest_eou_score, 4),
+            interrupt_score=round(self._latest_interrupt_score, 4),
+            lip_aperture=round(self._latest_visual.lip_aperture_ratio, 4) if self._latest_visual else 0.0,
+            gaze_aversion=round(1.0 if (self._latest_visual and self._latest_visual.gaze_averted) else 0.0, 4),
+            ring_buffer_fill_ms=round(fill_ms, 2),
+            ttfa_ms=round(self.tts.last_ttfa_ms or self._last_latency.tts_ttfb_ms, 2),
+            rtf=round(self.tts.last_rtf, 3),
+            ice_state=ice_state,
+            ws_rtt_ms=round(self._ws_rtt_ms, 2),
+        )
+        await self.bus.publish_immediate(Plane.FEEDBACK, "v2.telemetry.metrics_tick", tick)
+
+    def _arm_silence_watchdog_if_active(self) -> None:
+        if not self._call_active or self.protocol_version != "v2":
+            return
+
+        async def _on_checkin() -> None:
+            if not self._call_active or self.agent_state == AgentSpeechState.SPEAKING:
+                return
+            pending = next(
+                (n.utterance_span for n in self.dag.snapshot().nodes if n.status == IntentStatus.PENDING),
+                "anything else",
+            )
+            msg = self.bot_fsm.persona.silence_checkin_text.replace("{pending_topic}", pending[:40])
+            await self._synthesize_and_stream(
+                reply_text=msg,
+                turn_t0_ns=time.perf_counter_ns(),
+                dag_ms=0.0,
+                ttft_ms=0.1,
+                cache_hit=False,
+                is_recovery=False,
+                is_greeting=False,
+            )
+
+        async def _on_wrapup() -> None:
+            if not self._call_active or self.agent_state == AgentSpeechState.SPEAKING:
+                return
+            await self._synthesize_and_stream(
+                reply_text=self.bot_fsm.persona.wrap_up_text,
+                turn_t0_ns=time.perf_counter_ns(),
+                dag_ms=0.0,
+                ttft_ms=0.1,
+                cache_hit=False,
+                is_recovery=False,
+                is_greeting=False,
+            )
+            await self.bot_fsm.transition("IDLE", "silence_wrap_up")
+
+        self.timers.start_silence_watchdog(
+            lambda: self._call_active and self.agent_state != AgentSpeechState.SPEAKING,
+            _on_checkin,
+            _on_wrapup,
+        )
+
+    async def start_call_v2(self, background_tts: bool = True) -> DualHorizonState:
+        self._call_active = True
+        self._muted = False
+        await self.bot_fsm.transition("GREETING", "call_started", turn_id="turn_greet", audio_rms=0.16)
+        await self._publish_v2_dag_snapshot()
+        await self._maybe_emit_metrics_tick(force=True)
+        greeting = self.bot_fsm.greeting_line()
+        coro = self._synthesize_and_stream(
+            reply_text=greeting,
+            turn_t0_ns=time.perf_counter_ns(),
+            dag_ms=0.0,
+            ttft_ms=0.1,
+            cache_hit=False,
+            is_recovery=False,
+            stream_delay_ms=10.0,
+            is_greeting=True,
+        )
+        if background_tts:
+            await self.cancel_active_response()
+            self.agent_state = AgentSpeechState.SPEAKING
+            self._active_generation_task = asyncio.create_task(coro, name="bot-greeting-turn")
+            return self.store.snapshot()
+        return await coro
+
+    async def end_call_v2(self) -> None:
+        self._call_active = False
+        await self.timers.cancel_all()
+        await self.cancel_active_response()
+        await self.speculative.cancel_prefetch()
+        await self.bot_fsm.transition("IDLE", "call_ended")
+
+    async def apply_bot_config_v2(
+        self,
+        persona_id: str | None = None,
+        voice_id: str | None = None,
+        verbosity: str | None = None,
+        interruption_sensitivity: str | None = None,
+    ) -> None:
+        target_id = persona_id or self.bot_fsm.persona.persona_id
+        updated = self.bot_fsm.set_persona(target_id, voice_id=voice_id)
+        if verbosity in ("concise", "balanced", "detailed"):
+            updated = updated.model_copy(update={"verbosity": verbosity})
+        if interruption_sensitivity in ("low", "medium", "high"):
+            updated = updated.model_copy(update={"interruption_sensitivity": interruption_sensitivity})
+        self.bot_fsm._persona = updated  # keep active FSM sensitivity/verbosity synced cleanly
+        self.tts.set_voice(updated.voice_id)
+        self.fusion.settings.interrupt_score.theta_hard_barge_in = sensitivity_to_barge_threshold(
+            updated.interruption_sensitivity
+        )
+        await self.bot_fsm.transition(
+            self.bot_fsm.state,
+            f"config_updated:{updated.persona_id}",
+            turn_id=self._active_turn_id or "",
+        )
+
+    async def confirm_tool_execution_by_token(
+        self,
+        confirmation_token: str,
+        approved: bool,
+    ) -> Any:
+        matched_intent_id: str | None = None
+        for intent_id, payload in list(self._pending_confirmations.items()):
+            expected = str(payload.get("confirmation_token", ""))
+            if hmac.compare_digest(expected, confirmation_token):
+                expires_at = float(payload.get("expires_at_ms", 0.0) or 0.0)
+                if expires_at > 0.0 and (time.time() * 1000.0) > expires_at:
+                    self._pending_confirmations.pop(intent_id, None)
+                    raise ValueError("Confirmation token expired")
+                matched_intent_id = intent_id
+                break
+        if matched_intent_id is None:
+            raise ValueError("Unknown or expired confirmation_token")
+
+        res = await self.confirm_tool_execution(
+            intent_id=matched_intent_id,
+            approved=approved,
+            confirmation_token=confirmation_token,
+        )
+        self.dag.resolve_intent(matched_intent_id)
+        await self._publish_v2_dag_snapshot()
+
+        if self.protocol_version == "v2":
+            summary = f"Approved: {res}" if approved else "Deployment cancelled safely."
+            await self._synthesize_and_stream(
+                reply_text=sanitize_for_speech(summary),
+                turn_t0_ns=time.perf_counter_ns(),
+                dag_ms=0.0,
+                ttft_ms=0.1,
+                cache_hit=False,
+                is_recovery=False,
+            )
+        return res
 
     def submit_user_utterance(
         self,
@@ -271,7 +553,11 @@ class CallingAgentSession:
         now_monotonic: float | None = None,
     ) -> tuple[FlushReceipt, DualHorizonState]:
         """Executes Control Plane HARD_BARGE_IN preemption (< 15ms ring buffer drop + rollback)."""
+        self.timers.cancel_ttft_watchdog()
+        self.timers.cancel_silence_watchdog()
         self._active_cancel_event.set()
+        prior_tokens = list(self.store.snapshot().speculative_tokens)
+        active_turn = self._active_turn_id or "turn_barge_in"
         receipt = await self.webrtc.flush_outbound_on_barge_in()
         await self.cancel_active_response()
         await self.speculative.cancel_prefetch()
@@ -295,6 +581,64 @@ class CallingAgentSession:
             now_monotonic=now_monotonic,
         )
         self.agent_state = AgentSpeechState.LISTENING
+        dropped_suffix = " ".join(dh_state.rolled_back_words).strip()
+        self.bot_fsm.record_barge_in_rollback(
+            dh_state.committed_transcript_after_rollback,
+            dropped_suffix,
+        )
+
+        # Track 0/1 v2 events (safe: DataChannelSync drops v2 topics in legacy v1 sessions)
+        await self.bus.publish_immediate(
+            Plane.CONTROL,
+            "v2.control.barge_in_flush",
+            ControlBargeInFlushEvent(
+                turn_id=active_turn,
+                epoch=receipt.new_epoch,
+                reason="hard_barge_in",
+                flush_ms=round(receipt.flush_duration_ms, 3),
+            ),
+        )
+        if prior_tokens or dh_state.speculative_tokens:
+            source_toks = dh_state.speculative_tokens or prior_tokens
+            word_states = [
+                StreamedWord(
+                    word=tok.word,
+                    start_ms=tok.start_ms,
+                    end_ms=tok.end_ms,
+                    status="spoken" if tok.committed else "rolled_back",
+                )
+                for tok in source_toks
+                if tok.word.strip()
+            ]
+            if word_states:
+                await self.bus.publish_immediate(
+                    Plane.DATA,
+                    "v2.transcript.word_stream",
+                    TranscriptWordStreamEvent(
+                        turn_id=active_turn,
+                        speaker="bot",
+                        words=word_states,
+                        is_final=True,
+                    ),
+                )
+        await self.bus.publish_immediate(
+            Plane.DATA,
+            "v2.transcript.rollback_applied",
+            TranscriptRollbackAppliedEvent(
+                turn_id=active_turn,
+                interrupted_at_ms=round(played_ms, 2),
+                committed_text=dh_state.committed_transcript_after_rollback,
+                dropped_unspoken_text=dropped_suffix,
+                flush_ms=round(receipt.flush_duration_ms, 3),
+            ),
+        )
+        await self.bot_fsm.transition(
+            "RECOVERING_BARGE_IN",
+            "hard_barge_in",
+            turn_id=active_turn,
+            audio_rms=0.0,
+        )
+
         self._last_latency = self._last_latency.model_copy(
             update={
                 "barge_in_flush_ms": round(receipt.flush_duration_ms, 3),
@@ -302,6 +646,7 @@ class CallingAgentSession:
             }
         )
         await self.bus.publish(Plane.FEEDBACK, "telemetry.latency", self._last_latency)
+        await self._maybe_emit_metrics_tick(force=True)
         return receipt, dh_state
 
     async def ingest_audio_frame(
@@ -314,6 +659,9 @@ class CallingAgentSession:
         t0 = time.perf_counter_ns()
         ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
         vad_res = self.vad.process_pcm(pcm_s16le)
+        self._latest_vad_prob = vad_res.vad_prob
+        if vad_res.is_speech:
+            self.timers.cancel_silence_watchdog()
         prosody_res = self.prosody.analyze_pcm(pcm_s16le)
         media_ingest_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
 
@@ -341,9 +689,12 @@ class CallingAgentSession:
 
         if decision is not None:
             self._last_decision = decision
+            self._latest_eou_score = decision.signals.eou_semantic_prob
+            self._latest_interrupt_score = decision.signals.interrupt_score
             await self.bus.publish(Plane.CONTROL, "telemetry.arbitration", decision)
             await self._dispatch_decision(decision, media_ingest_ms, arb_ms, asr_ms)
 
+        await self._maybe_emit_metrics_tick()
         return decision
 
     async def ingest_video_frame(
@@ -384,12 +735,33 @@ class CallingAgentSession:
 
             ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
             turn_t0 = time.perf_counter_ns()
+            self.timers.cancel_silence_watchdog()
 
-            # Check 6-second prosodic recovery cache first ("sorry, go ahead")
+            self._turn_seq += 1
+            user_turn_id = f"user_{self._turn_seq:04d}"
+            user_words = _text_to_streamed_words(utterance)
+            if user_words:
+                await self.bus.publish_immediate(
+                    Plane.DATA,
+                    "v2.transcript.word_stream",
+                    TranscriptWordStreamEvent(
+                        turn_id=user_turn_id,
+                        speaker="user",
+                        words=user_words,
+                        is_final=True,
+                    ),
+                )
+
+            # Check 6-second prosodic recovery cache first ("sorry, go ahead" / "sorry, keep going")
             recovered_text = self.recovery.attempt_recovery(self.store, utterance)
             if recovered_text is not None:
+                await self.bot_fsm.transition(
+                    "SPEAKING",
+                    "prosodic_recovery_resume",
+                    turn_id=user_turn_id,
+                )
                 coro = self._synthesize_and_stream(
-                    reply_text=recovered_text,
+                    reply_text=sanitize_for_speech(recovered_text),
                     turn_t0_ns=turn_t0,
                     dag_ms=0.0,
                     ttft_ms=0.2,
@@ -403,6 +775,12 @@ class CallingAgentSession:
                     self._active_generation_task = asyncio.create_task(coro)
                     return self.store.snapshot()
                 return await coro
+
+            await self.bot_fsm.transition(
+                "THINKING",
+                "reconciling_intent_dag",
+                turn_id=user_turn_id,
+            )
 
             # Reconcile Intent DAG (MERGE | SUPERSEDE | APPEND_QUEUE | NEW_INTENT)
             reconcile_results = await self.reconciler.reconcile(
@@ -421,15 +799,28 @@ class CallingAgentSession:
                     await self.tools.cancel_intent_tool(cancelled_id)
 
             # Trigger active intent diagnostic tool if applicable (gate privileged side-effect tools)
+            awaiting_confirmation = False
+            confirmation_prompts: list[str] = []
             for active_node in self.dag.active_intents():
                 action = active_node.entities.get("action")
                 if action in {"deploy"}:
+                    awaiting_confirmation = True
                     conf_token = secrets.token_urlsafe(16)
+                    expires_at_ms = int((time.time() + 120.0) * 1000.0)
+                    sanitized_args = {k: str(v) for k, v in active_node.entities.items()}
+                    human_summary = (
+                        f"Approve {action} action"
+                        + (f" targeting {sanitized_args['environment']}" if "environment" in sanitized_args else "")
+                    )
                     self._pending_confirmations[active_node.intent_id] = {
                         "tool_name": action,
                         "entities": dict(active_node.entities),
                         "confirmation_token": conf_token,
+                        "expires_at_ms": expires_at_ms,
                     }
+                    confirmation_prompts.append(
+                        self.bot_fsm.confirmation_spoken_prompt(action, active_node.entities)
+                    )
                     await self.bus.publish_immediate(
                         Plane.CONTROL,
                         "control.confirmation_required",
@@ -441,6 +832,19 @@ class CallingAgentSession:
                             "confirmation_token": conf_token,
                             "message": f"Approval required to execute '{action}' ({active_node.entities}).",
                         },
+                    )
+                    await self.bus.publish_immediate(
+                        Plane.CONTROL,
+                        "v2.control.confirmation_required",
+                        ControlConfirmationRequiredEvent(
+                            confirmation_token=conf_token,
+                            tool_name=action,
+                            sanitized_args=sanitized_args,
+                            risk_level="high",
+                            expires_at_ms=expires_at_ms,
+                            human_summary=human_summary,
+                            intent_id=active_node.intent_id,
+                        ),
                     )
                 elif action in {"check_logs", "get_memory_stats", "notify_channel"}:
                     rec = await self.tools.launch_for_intent(
@@ -456,19 +860,39 @@ class CallingAgentSession:
 
             dag_snapshot = self.dag.snapshot()
             await self.bus.publish(Plane.DATA, "telemetry.intent_dag", dag_snapshot)
+            await self._publish_v2_dag_snapshot()
             await self.checkpoint.save_dag(dag_snapshot)
 
-            self._turn_seq += 1
-            user_turn_id = f"user_{self._turn_seq:04d}"
             self.store.add_user_turn(user_turn_id, utterance, timestamp_ms=ts)
 
-            cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
-                store=self.store,
-                dag=self.dag,
-                utterance=utterance,
-                tool_outputs=self.tools.all_results(),
-            )
-            reply_text = "".join(tokens).strip()
+            async def _on_ttft_delay() -> None:
+                if self.protocol_version == "v2" and self.agent_state == AgentSpeechState.LISTENING:
+                    await self.bot_fsm.transition(
+                        "THINKING",
+                        f"ttft_cue:{sanitize_for_speech(self.bot_fsm.persona.thinking_cue_text)}",
+                        turn_id=user_turn_id,
+                    )
+
+            self.timers.start_ttft_watchdog(user_turn_id, _on_ttft_delay)
+            behavior_context = self.bot_fsm.build_behavior_context(self.dag, reconcile_results)
+            try:
+                cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
+                    store=self.store,
+                    dag=self.dag,
+                    utterance=utterance,
+                    tool_outputs=self.tools.all_results(),
+                    extra_context=behavior_context,
+                )
+            finally:
+                self.timers.cancel_ttft_watchdog()
+
+            raw_reply = "".join(tokens).strip()
+            if confirmation_prompts and self.protocol_version == "v2":
+                combined = f"{raw_reply} {confirmation_prompts[0]}".strip() if raw_reply else confirmation_prompts[0]
+            else:
+                combined = raw_reply
+            reply_text = sanitize_for_speech(combined) or combined
+
             coro = self._synthesize_and_stream(
                 reply_text=reply_text,
                 turn_t0_ns=turn_t0,
@@ -477,6 +901,7 @@ class CallingAgentSession:
                 cache_hit=cache_hit,
                 is_recovery=False,
                 stream_delay_ms=stream_delay_ms,
+                awaiting_confirmation=awaiting_confirmation,
             )
             if background_tts:
                 await self.cancel_active_response()
@@ -520,8 +945,19 @@ class CallingAgentSession:
         asr_ms: float,
     ) -> None:
         if decision.action_directive == ActionDirective.CONTINUE_AGENT_PLAYBACK:
+            await self.bot_fsm.transition(
+                "BACKCHANNEL_ACK",
+                "backchannel_bypass",
+                turn_id=self._active_turn_id or "",
+            )
             self._partial_transcript_buf = ""
             self.asr.reset()
+            if self.agent_state == AgentSpeechState.SPEAKING:
+                await self.bot_fsm.transition(
+                    "SPEAKING",
+                    "resume_smooth",
+                    turn_id=self._active_turn_id or "",
+                )
             return
 
         if decision.action_directive == ActionDirective.RECONCILE_SOFT_CORRECTION:
@@ -534,6 +970,7 @@ class CallingAgentSession:
                     timestamp_ms=decision.timestamp_ms,
                 )
                 await self.bus.publish(Plane.DATA, "telemetry.intent_dag", self.dag.snapshot())
+                await self._publish_v2_dag_snapshot()
                 self._partial_transcript_buf = ""
                 self.asr.reset()
             return
@@ -552,11 +989,13 @@ class CallingAgentSession:
                     timestamp_ms=decision.timestamp_ms,
                 )
                 await self.bus.publish(Plane.DATA, "telemetry.intent_dag", self.dag.snapshot())
+                await self._publish_v2_dag_snapshot()
                 await self.speculative.start_prefetch(
                     store=self.store,
                     dag=self.dag,
                     utterance=self._pre_pause_partial,
                     tool_outputs=self.tools.all_results(),
+                    extra_context=self.bot_fsm.build_behavior_context(self.dag),
                 )
             return
 
@@ -586,6 +1025,9 @@ class CallingAgentSession:
         cache_hit: bool,
         is_recovery: bool,
         stream_delay_ms: float = 0.0,
+        is_greeting: bool = False,
+        awaiting_confirmation: bool = False,
+        auto_advance_pending: bool = True,
     ) -> DualHorizonState:
         self._turn_seq += 1
         turn_id = f"turn_{self._turn_seq:04d}"
@@ -624,9 +1066,43 @@ class CallingAgentSession:
         async for chunk in self.tts.synthesize_stream(reply_text):
             if self._active_cancel_event.is_set():
                 break
+            pcm_arr = np.frombuffer(chunk.pcm_s16le, dtype=np.int16).astype(np.float32) / 32768.0
+            chunk_rms = float(np.sqrt(np.mean(pcm_arr**2))) if pcm_arr.size else 0.0
             if first_tts_ms is None:
                 first_tts_ms = chunk.ttfb_ms
+                target_state: BotLifecycleState = "GREETING" if is_greeting else "SPEAKING"
+                await self.bot_fsm.transition(
+                    target_state,
+                    "tts_streaming",
+                    turn_id=turn_id,
+                    audio_rms=round(min(1.0, chunk_rms * 2.5), 4),
+                )
             self.store.append_speculative_tokens(chunk.word_alignments)
+
+            if self.protocol_version == "v2":
+                await self.bus.publish_immediate(
+                    Plane.DATA,
+                    "v2.audio.tts_chunk",
+                    AudioTtsChunkEvent(
+                        turn_id=turn_id,
+                        epoch=self._active_epoch,
+                        sample_rate_hz=chunk.sample_rate_hz,
+                        pcm_b64=base64.b64encode(chunk.pcm_s16le).decode("ascii"),
+                        is_final=chunk.is_final,
+                    ),
+                )
+                streamed_words = _tokens_to_streamed_words(self.store.snapshot().speculative_tokens)
+                if streamed_words:
+                    await self.bus.publish_immediate(
+                        Plane.DATA,
+                        "v2.transcript.word_stream",
+                        TranscriptWordStreamEvent(
+                            turn_id=turn_id,
+                            speaker="bot",
+                            words=streamed_words,
+                            is_final=False,
+                        ),
+                    )
 
             # B-05 Backpressure: drain buffered frames if chunk exceeds remaining ring-buffer space
             while (
@@ -653,11 +1129,33 @@ class CallingAgentSession:
         if is_recovery:
             state = state.model_copy(update={"generation_state": GenerationState.RECOVERED})
         self.agent_state = AgentSpeechState.LISTENING
+        if not is_greeting:
+            self.bot_fsm.clear_barge_in_recovery()
+
+        if self.protocol_version == "v2":
+            final_words = _tokens_to_streamed_words(state.speculative_tokens, force_spoken=True)
+            if final_words:
+                await self.bus.publish_immediate(
+                    Plane.DATA,
+                    "v2.transcript.word_stream",
+                    TranscriptWordStreamEvent(
+                        turn_id=turn_id,
+                        speaker="bot",
+                        words=final_words,
+                        is_final=True,
+                    ),
+                )
 
         # Mark primary active intent resolved and promote next queued pending intent if any
+        promoted_next: IntentNode | None = None
         for active in self.dag.active_intents():
-            self.dag.resolve_intent(active.intent_id)
+            if active.intent_id in self._pending_confirmations:
+                continue
+            cand = self.dag.resolve_intent(active.intent_id)
+            if cand is not None and promoted_next is None:
+                promoted_next = cand
         await self.bus.publish(Plane.DATA, "telemetry.intent_dag", self.dag.snapshot())
+        await self._publish_v2_dag_snapshot()
         await self.bus.publish(Plane.FEEDBACK, "telemetry.dual_horizon", state)
 
         total_ms = (time.perf_counter_ns() - turn_t0_ns) / 1_000_000.0
@@ -683,7 +1181,44 @@ class CallingAgentSession:
             }
         )
         await self.bus.publish(Plane.FEEDBACK, "telemetry.latency", self._last_latency)
+        await self._maybe_emit_metrics_tick(force=True)
         await self.checkpoint.append_latency_sample(self.session_id, self._last_latency)
+
+        if (
+            self.protocol_version == "v2"
+            and auto_advance_pending
+            and not awaiting_confirmation
+            and not is_greeting
+            and promoted_next is not None
+        ):
+            segue = self.bot_fsm.next_pending_transition_line(promoted_next)
+            p_action = promoted_next.entities.get("action")
+            if p_action in {"check_logs", "get_memory_stats", "notify_channel"}:
+                rec = await self.tools.launch_for_intent(
+                    promoted_next.intent_id,
+                    p_action,
+                    promoted_next.entities,
+                )
+                if rec.task is not None:
+                    await rec.task
+            if segue and not self._active_cancel_event.is_set():
+                await self._synthesize_and_stream(
+                    reply_text=sanitize_for_speech(segue),
+                    turn_t0_ns=time.perf_counter_ns(),
+                    dag_ms=0.0,
+                    ttft_ms=0.1,
+                    cache_hit=False,
+                    is_recovery=False,
+                    stream_delay_ms=stream_delay_ms,
+                    auto_advance_pending=False,
+                )
+                return self.store.snapshot()
+
+        if awaiting_confirmation or self._pending_confirmations:
+            await self.bot_fsm.transition("AWAITING_CONFIRMATION", "confirmation_pending", turn_id=turn_id)
+        else:
+            await self.bot_fsm.transition("LISTENING", "turn_complete", turn_id=turn_id)
+            self._arm_silence_watchdog_if_active()
         return state
 
 
@@ -784,12 +1319,18 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
         await websocket.close(code=4401, reason="Unauthorized")
         return
 
-    await websocket.accept()
-    session = CallingAgentSession(
+    protocol = websocket.query_params.get("protocol", "v1").lower()
+    if protocol not in ("v1", "v2"):
+        protocol = "v1"
+
+    session = await asyncio.to_thread(
+        CallingAgentSession,
         session_id=session_id or str(uuid.uuid4()),
         config=cfg,
         checkpoint_store=_SHARED_CHECKPOINT,
+        protocol_version=protocol,
     )
+    await websocket.accept()
     _SESSIONS[session.session_id] = session
     ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
 
@@ -800,87 +1341,157 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
     await session.start()
 
     try:
-        # Hydrate connected UI immediately with empty DAG and DualHorizon baseline
-        await session.datachannel.broadcast_model(session.dag.snapshot())
-        await session.datachannel.broadcast_model(session.store.snapshot())
+        if protocol == "v2":
+            await session.bot_fsm.transition("CONNECTING", "ws_connected")
+            await session._publish_v2_dag_snapshot()
+            await session._maybe_emit_metrics_tick(force=True)
+            await session.bot_fsm.transition("LISTENING", "ready")
 
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                msg = json.loads(raw)
-                if not isinstance(msg, dict):
-                    raise ValueError("WebSocket message must be a JSON object")
-                msg_type = msg.get("type")
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    payload = json.loads(raw)
+                    cmd = parse_client_envelope(payload)
+                    ctype = cmd.type
 
-                if msg_type == "audio_frame":
-                    pcm = base64.b64decode(msg["pcm_b64"])
-                    await session.ingest_audio_frame(
-                        pcm,
-                        transcript_hint=msg.get("transcript_hint"),
-                        timestamp_ms=msg.get("timestamp_ms"),
-                    )
-                elif msg_type == "playback_ack":
-                    await session.alignment.on_client_playback_ack(float(msg.get("played_ms", 0.0)))
-                elif msg_type == "video_frame":
-                    import io
-                    from PIL import Image
+                    if ctype == "audio.pcm_chunk":
+                        if not session._muted:
+                            pcm = base64.b64decode(cmd.pcm_b64)
+                            await session.ingest_audio_frame(
+                                pcm,
+                                transcript_hint=cmd.transcript_hint,
+                                timestamp_ms=cmd.timestamp_ms,
+                            )
+                    elif ctype == "video.keyframe":
+                        import io
+                        from PIL import Image
 
-                    jpeg_bytes = base64.b64decode(msg["jpeg_b64"])
-                    rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
-                    await session.ingest_video_frame(
-                        rgb,
-                        timestamp_ms=msg.get("timestamp_ms"),
-                        speech_active=(session.agent_state == AgentSpeechState.SPEAKING),
-                    )
-                elif msg_type == "user_utterance":
-                    session.submit_user_utterance(
-                        utterance=str(msg.get("text", "")),
-                        is_post_pause_continuation=bool(msg.get("is_post_pause", False)),
-                        stream_delay_ms=float(msg.get("stream_delay_ms", 20.0)),
-                    )
-                elif msg_type == "confirm_tool":
-                    result = await session.confirm_tool_execution(
-                        intent_id=str(msg["intent_id"]),
-                        approved=bool(msg.get("approved", False)),
-                        confirmation_token=msg.get("confirmation_token"),
-                    )
+                        jpeg_bytes = base64.b64decode(cmd.jpeg_b64)
+                        rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
+                        await session.ingest_video_frame(
+                            rgb,
+                            timestamp_ms=cmd.frame_timestamp_ms,
+                            speech_active=(session.agent_state == AgentSpeechState.SPEAKING),
+                        )
+                        await session._maybe_emit_metrics_tick()
+                    elif ctype == "audio.playback_ack":
+                        await session.alignment.on_client_playback_ack(cmd.played_audio_ms)
+                    elif ctype == "control.confirm_tool_execution":
+                        await session.confirm_tool_execution_by_token(
+                            confirmation_token=cmd.confirmation_token,
+                            approved=cmd.approved,
+                        )
+                    elif ctype == "control.bot_config_update":
+                        await session.apply_bot_config_v2(
+                            persona_id=cmd.persona_id,
+                            voice_id=cmd.voice_id,
+                            verbosity=cmd.verbosity,
+                            interruption_sensitivity=cmd.interruption_sensitivity,
+                        )
+                    elif ctype == "control.call_lifecycle":
+                        if cmd.action == "start_call":
+                            await session.start_call_v2(background_tts=True)
+                        elif cmd.action == "end_call":
+                            await session.end_call_v2()
+                        elif cmd.action == "mute":
+                            session._muted = True
+                            session._partial_transcript_buf = ""
+                        elif cmd.action == "unmute":
+                            session._muted = False
+                        elif cmd.action == "manual_barge_in":
+                            receipt, _ = await session.handle_hard_barge_in()
+                            FLUSH_HIST.observe(receipt.flush_duration_ms)
+                    elif ctype == "control.user_utterance":
+                        session.submit_user_utterance(
+                            utterance=cmd.text,
+                            is_post_pause_continuation=cmd.is_post_pause,
+                            stream_delay_ms=10.0,
+                        )
+                except (json.JSONDecodeError, ValidationError, ValueError, KeyError, binascii.Error) as exc:
+                    err = ControlErrorEvent(code="INVALID_PAYLOAD", detail=str(exc))
+                    await websocket.send_text(err.model_dump_json())
+        else:
+            # Hydrate connected legacy UI immediately with empty DAG and DualHorizon baseline
+            await session.datachannel.broadcast_model(session.dag.snapshot())
+            await session.datachannel.broadcast_model(session.store.snapshot())
+
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw)
+                    if not isinstance(msg, dict):
+                        raise ValueError("WebSocket message must be a JSON object")
+                    msg_type = msg.get("type")
+
+                    if msg_type == "audio_frame":
+                        pcm = base64.b64decode(msg["pcm_b64"])
+                        await session.ingest_audio_frame(
+                            pcm,
+                            transcript_hint=msg.get("transcript_hint"),
+                            timestamp_ms=msg.get("timestamp_ms"),
+                        )
+                    elif msg_type == "playback_ack":
+                        await session.alignment.on_client_playback_ack(float(msg.get("played_ms", 0.0)))
+                    elif msg_type == "video_frame":
+                        import io
+                        from PIL import Image
+
+                        jpeg_bytes = base64.b64decode(msg["jpeg_b64"])
+                        rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
+                        await session.ingest_video_frame(
+                            rgb,
+                            timestamp_ms=msg.get("timestamp_ms"),
+                            speech_active=(session.agent_state == AgentSpeechState.SPEAKING),
+                        )
+                    elif msg_type == "user_utterance":
+                        session.submit_user_utterance(
+                            utterance=str(msg.get("text", "")),
+                            is_post_pause_continuation=bool(msg.get("is_post_pause", False)),
+                            stream_delay_ms=float(msg.get("stream_delay_ms", 20.0)),
+                        )
+                    elif msg_type == "confirm_tool":
+                        result = await session.confirm_tool_execution(
+                            intent_id=str(msg["intent_id"]),
+                            approved=bool(msg.get("approved", False)),
+                            confirmation_token=msg.get("confirmation_token"),
+                        )
+                        await websocket.send_text(
+                            json.dumps({"event_type": "TOOL_CONFIRMATION_RESULT", "result": result})
+                        )
+                    elif msg_type == "simulate_backchannel":
+                        sr = session.config.runtime.sample_rate_hz
+                        t = np.arange(int(sr * 0.02), dtype=np.float32) / sr
+                        pcm = (np.sin(2 * np.pi * 170.0 * t) * 0.12 * 32767.0).astype(np.int16).tobytes()
+                        session.agent_state = AgentSpeechState.SPEAKING
+                        await session.ingest_audio_frame(pcm, transcript_hint=str(msg.get("text", "uh-huh")))
+                    elif msg_type == "simulate_barge_in":
+                        target_played_ms = float(msg.get("played_ms", 1200.0))
+                        epoch = session.ring_buffer.begin_turn("turn_live_barge_in")
+                        session.store.begin_assistant_turn("turn_live_barge_in")
+                        async for chunk in session.tts.synthesize_stream(
+                            "I checked server alpha and its CPU utilization has been climbing steadily over the last ten minutes."
+                        ):
+                            session.store.append_speculative_tokens(chunk.word_alignments)
+                            session.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
+                        bytes_to_play = int(
+                            (target_played_ms / 1000.0)
+                            * session.ring_buffer.sample_rate_hz
+                            * session.ring_buffer.bytes_per_sample
+                        )
+                        session.ring_buffer.read_pcm(bytes_to_play)
+                        await session.alignment.update_played_ms(session.ring_buffer.played_audio_ms)
+                        receipt, _ = await session.handle_hard_barge_in()
+                        FLUSH_HIST.observe(receipt.flush_duration_ms)
+                    elif msg_type == "ping":
+                        await websocket.send_text(json.dumps({"event_type": "PONG", "ts": int(time.time() * 1000)}))
+                    else:
+                        await websocket.send_text(
+                            json.dumps({"event_type": "ERROR", "code": "UNKNOWN_TYPE", "detail": f"Unsupported type: {msg_type}"})
+                        )
+                except (json.JSONDecodeError, KeyError, ValueError, binascii.Error) as exc:
                     await websocket.send_text(
-                        json.dumps({"event_type": "TOOL_CONFIRMATION_RESULT", "result": result})
+                        json.dumps({"event_type": "ERROR", "code": "INVALID_PAYLOAD", "detail": str(exc)})
                     )
-                elif msg_type == "simulate_backchannel":
-                    sr = session.config.runtime.sample_rate_hz
-                    t = np.arange(int(sr * 0.02), dtype=np.float32) / sr
-                    pcm = (np.sin(2 * np.pi * 170.0 * t) * 0.12 * 32767.0).astype(np.int16).tobytes()
-                    session.agent_state = AgentSpeechState.SPEAKING
-                    await session.ingest_audio_frame(pcm, transcript_hint=str(msg.get("text", "uh-huh")))
-                elif msg_type == "simulate_barge_in":
-                    target_played_ms = float(msg.get("played_ms", 1200.0))
-                    epoch = session.ring_buffer.begin_turn("turn_live_barge_in")
-                    session.store.begin_assistant_turn("turn_live_barge_in")
-                    async for chunk in session.tts.synthesize_stream(
-                        "I checked server alpha and its CPU utilization has been climbing steadily over the last ten minutes."
-                    ):
-                        session.store.append_speculative_tokens(chunk.word_alignments)
-                        session.ring_buffer.write_pcm(chunk.pcm_s16le, epoch=epoch)
-                    bytes_to_play = int(
-                        (target_played_ms / 1000.0)
-                        * session.ring_buffer.sample_rate_hz
-                        * session.ring_buffer.bytes_per_sample
-                    )
-                    session.ring_buffer.read_pcm(bytes_to_play)
-                    await session.alignment.update_played_ms(session.ring_buffer.played_audio_ms)
-                    receipt, _ = await session.handle_hard_barge_in()
-                    FLUSH_HIST.observe(receipt.flush_duration_ms)
-                elif msg_type == "ping":
-                    await websocket.send_text(json.dumps({"event_type": "PONG", "ts": int(time.time() * 1000)}))
-                else:
-                    await websocket.send_text(
-                        json.dumps({"event_type": "ERROR", "code": "UNKNOWN_TYPE", "detail": f"Unsupported type: {msg_type}"})
-                    )
-            except (json.JSONDecodeError, KeyError, ValueError, binascii.Error) as exc:
-                await websocket.send_text(
-                    json.dumps({"event_type": "ERROR", "code": "INVALID_PAYLOAD", "detail": str(exc)})
-                )
     except WebSocketDisconnect:
         logger.info("ws_client_disconnected", session_id=session.session_id)
     finally:

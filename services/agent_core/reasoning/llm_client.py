@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -28,13 +29,29 @@ class StreamingLLMClient:
         max_tokens: int = 320,
         temperature: float = 0.3,
         use_remote: bool = False,
+        api_key: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (os.getenv("VLLM_BASE_URL") or base_url).rstrip("/")
         self.model = model
         self.timeout_sec = timeout_sec
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.use_remote = use_remote
+        self.api_key = api_key or os.getenv("LLM_API_KEY", os.getenv("OPENAI_API_KEY", ""))
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=self.timeout_sec,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def stream_response(
         self,
@@ -71,22 +88,53 @@ class StreamingLLMClient:
             "temperature": self.temperature,
             "stream": True,
         }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-                async with client.stream("POST", f"{self.base_url}/chat/completions", json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if cancel_event is not None and cancel_event.is_set():
+            client = self._get_client()
+            async with client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=headers,
+            ) as resp:
+                resp.raise_for_status()
+                line_iter = resp.aiter_lines()
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        await resp.aclose()
+                        return
+                    read_task = asyncio.create_task(line_iter.__anext__())
+                    if cancel_event is not None:
+                        cancel_wait = asyncio.create_task(cancel_event.wait())
+                        done, pending = await asyncio.wait(
+                            {read_task, cancel_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        if cancel_wait in done and cancel_event.is_set():
+                            await resp.aclose()
                             return
-                        if not line or not line.startswith("data: "):
-                            continue
-                        data_str = line[6:].strip()
-                        if data_str == "[DONE]":
-                            return
-                        chunk = json.loads(data_str)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
-                        if delta:
-                            yield delta
+                    try:
+                        line = await read_task
+                    except StopAsyncIteration:
+                        return
+                    if cancel_event is not None and cancel_event.is_set():
+                        await resp.aclose()
+                        return
+                    if not line or not line.startswith("data: "):
+                        continue
+                    data_str = line[6:].strip()
+                    if data_str == "[DONE]":
+                        return
+                    chunk = json.loads(data_str)
+                    delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+                    if delta:
+                        yield delta
         except Exception as exc:
             logger.warning("vllm_stream_unavailable_fallback_local", error=str(exc))
             fallback = "I lost connection to the inference backend, but I can still help locally."

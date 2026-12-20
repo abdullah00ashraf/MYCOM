@@ -175,3 +175,55 @@ async def test_real_pykokoro_neural_word_timings_and_rollback() -> None:
         assert state.rolled_back_words[-1] not in pred_words
     finally:
         engine.close()
+
+
+@pytest.mark.asyncio
+async def test_openvino_kokoro_pred_dur_alignment_and_rollback() -> None:
+    from pathlib import Path
+    from services.agent_core.synthesis.kokoro_engine import KokoroEngine, HAS_OPENVINO, HAS_PYKOKORO
+    from services.agent_core.transport.audio_ring_buffer import AudioRingBuffer
+
+    ov_xml = Path("c:/Producttolaunch/MYCOM/.cache/openvino_kokoro/openvino_model.xml")
+    if not HAS_OPENVINO or not HAS_PYKOKORO or not ov_xml.exists():
+        pytest.skip("OpenVINO Kokoro INT8 IR cache not populated")
+
+    engine = KokoroEngine(sample_rate_hz=24000, load_pipeline=True, accelerator="openvino_ir")
+    assert engine.backend_name == "openvino_ir"
+    assert engine.pipeline_loaded is True
+    try:
+        ring = AudioRingBuffer(sample_rate_hz=24000, capacity_ms=8000, jitter_compensation_ms=45.0)
+        store = DualHorizonStore(recovery_ttl_sec=6.0, commit_ratio=0.5)
+        rollback = RollbackEngine(store=store, jitter_compensation_ms=45.0)
+
+        epoch = ring.begin_turn("ov_kokoro_01")
+        store.begin_assistant_turn("ov_kokoro_01")
+        sentence = "Deployment passed across all availability zones."
+        tokens = []
+        async for chunk in engine.synthesize_stream(sentence):
+            tokens.extend(chunk.word_alignments)
+            store.append_speculative_tokens(chunk.word_alignments)
+            ring.write_pcm(chunk.pcm_s16le, epoch=epoch)
+
+        assert engine.last_rtf > 0.0
+        assert len(tokens) == len(sentence.split())
+        assert all(tok.end_ms > tok.start_ms for tok in tokens)
+        assert tokens == sorted(tokens, key=lambda t: t.start_ms)
+
+        cut_bytes = int(ring.available_bytes * 0.45)
+        cut_bytes -= cut_bytes % ring.bytes_per_sample
+        ring.read_pcm(cut_bytes)
+        receipt = ring.flush()
+
+        heard_ms = max(0.0, receipt.played_audio_ms - ring.jitter_compensation_ms)
+        gt_words = [
+            tok.word for tok in tokens if tok.start_ms + 0.5 * (tok.end_ms - tok.start_ms) <= heard_ms
+        ]
+        state = await rollback.rollback_on_interrupt(
+            played_audio_ms=receipt.played_audio_ms,
+            apply_jitter_compensation=True,
+        )
+        pred_words = state.committed_transcript_after_rollback.replace("[INTERRUPTED_BY_USER]", "").split()
+        assert pred_words == gt_words
+        assert len(state.rolled_back_words) > 0
+    finally:
+        engine.close()

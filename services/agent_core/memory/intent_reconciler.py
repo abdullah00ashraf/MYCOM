@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -127,7 +128,10 @@ def _has_slot_conflict(
     previous_partial: str,
     window_ms: float,
 ) -> bool:
-    """Returns True when a post-pause or repair clause overwrites an active slot within window."""
+    """Returns True when a post-pause or repair clause overwrites an unresolved active slot within window."""
+    if primary_active.status not in (IntentStatus.ACTIVE, IntentStatus.PENDING):
+        return False
+
     within_window = bool(previous_partial.strip()) or (
         abs(ts - primary_active.timestamp_ms) <= window_ms
     )
@@ -169,6 +173,20 @@ class IntentReconciler:
         self.use_remote_llm = use_remote_llm
         self.timeout_sec = max(0.02, timeout_ms / 1000.0)
         self.reconciliation_window_ms = max(1000.0, reconciliation_window_ms)
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=self.timeout_sec,
+                limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            )
+        return self._http_client
+
+    async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     async def reconcile(
         self,
@@ -221,22 +239,25 @@ class IntentReconciler:
                         {
                             "previous_partial": previous_partial,
                             "new_utterance": new_utterance,
-                            "dag": dag.snapshot().model_dump(),
+                            "active_nodes": [n.model_dump() for n in dag.active_intents()[:4]],
                         }
                     ),
                 },
             ],
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-                resp = await client.post(f"{self.reconciler_url.rstrip('/')}/chat/completions", json=payload)
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = json.loads(content)
-                ops = parsed.get("operations", [])
-                if not isinstance(ops, list) or not ops:
-                    return None
-                return self._apply_structured_ops(dag, ops, ts, t0_ns)
+            client = self._get_client()
+            resp = await asyncio.wait_for(
+                client.post(f"{self.reconciler_url.rstrip('/')}/chat/completions", json=payload),
+                timeout=self.timeout_sec,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            parsed = json.loads(content)
+            ops = parsed.get("operations", [])
+            if not isinstance(ops, list) or not ops:
+                return None
+            return self._apply_structured_ops(dag, ops, ts, t0_ns)
         except Exception as exc:
             logger.debug("remote_reconciler_fallback_deterministic", error=str(exc))
             return None

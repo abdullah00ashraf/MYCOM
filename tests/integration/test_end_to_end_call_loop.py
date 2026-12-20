@@ -320,3 +320,200 @@ def test_prod_startup_fails_on_defaults_and_auth_token_disabled_outside_dev(
         tok_resp = dev_client.post("/auth/token?session_id=s1")
         assert tok_resp.status_code == 200
         assert tok_resp.json()["session_id"] == "s1"
+
+
+def test_ws_v2_protocol_bot_lifecycle_rollback_dag_and_timers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as pytime
+    from services.agent_core.contracts.protocol_v2 import parse_server_envelope
+
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("AGENT_ENV", "development")
+    cfg = load_agent_config()
+    session_id = "ws_v2_e2e_01"
+    token = issue_session_token(session_id, cfg.transport.livekit_api_secret)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _drain_until(ws, predicate, limit: int = 60, per_recv_timeout: float = 6.0):
+        seen = []
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            for _ in range(limit):
+                fut = pool.submit(ws.receive_json)
+                try:
+                    pkt = fut.result(timeout=per_recv_timeout)
+                except Exception as exc:
+                    raise TimeoutError(
+                        f"Timed out waiting for WS v2 packet after receiving {len(seen)} events: "
+                        f"{[(p.get('event_type'), p.get('state')) for p in seen]}"
+                    ) from exc
+                parse_server_envelope(pkt)
+                seen.append(pkt)
+                if predicate(pkt):
+                    return seen
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        return seen
+
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/call/{session_id}?protocol=v2&token={token}") as ws:
+            init_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "LISTENING",
+                limit=10,
+            )
+            assert any(p.get("event_type") == "intent.dag_snapshot" for p in init_pkts)
+            assert any(p.get("event_type") == "telemetry.metrics_tick" for p in init_pkts)
+
+            # 1. Start call triggers immediate GREETING -> audio -> LISTENING
+            ws.send_json({"type": "control.call_lifecycle", "action": "start_call"})
+            greet_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "LISTENING",
+                limit=30,
+            )
+            assert any(
+                p.get("event_type") == "bot.state_changed" and p.get("state") == "GREETING"
+                for p in greet_pkts
+            )
+            assert any(p.get("event_type") == "audio.tts_chunk" for p in greet_pkts)
+
+            # 2. Multi-context override BEFORE prior ACTIVE intent resolves + PENDING queue auto-advance
+            ws.send_json({"type": "control.user_utterance", "text": "Book it for Tuesday", "is_post_pause": False})
+            _drain_until(ws, lambda p: p.get("event_type") == "audio.tts_chunk", limit=20)
+            ws.send_json(
+                {
+                    "type": "control.user_utterance",
+                    "text": "actually make it Thursday, and also pull billing error logs",
+                    "is_post_pause": True,
+                }
+            )
+            dag_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "LISTENING",
+                limit=80,
+            )
+            snaps = [p for p in dag_pkts if p.get("event_type") == "intent.dag_snapshot"]
+            assert snaps
+            assert any(n["status"] == "SUPERSEDED" for n in snaps[-1]["nodes"])
+
+            # 3. Manual hard barge-in -> RECOVERING_BARGE_IN + rollback + suffix resume
+            ws.send_json({"type": "control.user_utterance", "text": "Check server alpha", "is_post_pause": False})
+            _drain_until(ws, lambda p: p.get("event_type") == "audio.tts_chunk", limit=15)
+            pytime.sleep(0.05)
+            ws.send_json({"type": "control.call_lifecycle", "action": "manual_barge_in"})
+            barge_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "RECOVERING_BARGE_IN",
+                limit=30,
+            )
+            assert any(p.get("event_type") == "control.barge_in_flush" for p in barge_pkts)
+            assert any(p.get("event_type") == "transcript.rollback_applied" for p in barge_pkts)
+
+            ws.send_json({"type": "control.user_utterance", "text": "sorry, keep going", "is_post_pause": False})
+            rec_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "LISTENING",
+                limit=30,
+            )
+            assert any(p.get("event_type") == "transcript.word_stream" and p.get("speaker") == "bot" for p in rec_pkts)
+
+            # 4. Privileged deploy tool confirmation gate over v2 WS
+            ws.send_json({"type": "control.user_utterance", "text": "Deploy to production", "is_post_pause": False})
+            conf_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "AWAITING_CONFIRMATION",
+                limit=40,
+            )
+            conf_ev = next(p for p in conf_pkts if p.get("event_type") == "control.confirmation_required")
+            ws.send_json(
+                {
+                    "type": "control.confirm_tool_execution",
+                    "confirmation_token": conf_ev["confirmation_token"],
+                    "approved": True,
+                }
+            )
+            exec_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "LISTENING",
+                limit=30,
+            )
+            assert any(p.get("event_type") == "intent.dag_snapshot" for p in exec_pkts)
+
+            ws.send_json({"type": "control.call_lifecycle", "action": "end_call"})
+            end_pkts = _drain_until(
+                ws,
+                lambda p: p.get("event_type") == "bot.state_changed" and p.get("state") == "IDLE",
+                limit=10,
+            )
+            assert any(p.get("state") == "IDLE" for p in end_pkts)
+
+
+@pytest.mark.asyncio
+async def test_live_sse_loopback_streaming_and_15ms_cancel() -> None:
+    import json
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from services.agent_core.reasoning.llm_client import StreamingLLMClient
+
+    class _SSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n > 0:
+                _ = self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for idx in range(25):
+                    payload = {"choices": [{"delta": {"content": f"tok{idx} "}}]}
+                    self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    time.sleep(0.015)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        client = StreamingLLMClient(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="local-loopback-sse",
+            use_remote=True,
+            timeout_sec=5.0,
+        )
+        # 1. Full stream arrival
+        received: list[str] = []
+        async for tok in client.stream_response(messages=[{"role": "user", "content": "hi"}]):
+            received.append(tok)
+        assert len(received) == 25
+
+        # 2. Immediate <=15ms cancel_event abort mid-stream
+        cancel_ev = asyncio.Event()
+        partial: list[str] = []
+        t_cancel = 0.0
+        async for tok in client.stream_response(
+            messages=[{"role": "user", "content": "hi"}],
+            cancel_event=cancel_ev,
+        ):
+            partial.append(tok)
+            if len(partial) == 2:
+                t_cancel = time.perf_counter()
+                cancel_ev.set()
+        abort_ms = (time.perf_counter() - t_cancel) * 1000.0
+        assert len(partial) <= 3
+        assert abort_ms <= 15.0
+    finally:
+        server.shutdown()
+        server.server_close()

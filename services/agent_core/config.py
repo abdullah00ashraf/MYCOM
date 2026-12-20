@@ -28,6 +28,9 @@ class RuntimeSettings(BaseModel):
     video_idle_fps: int = Field(default=1, ge=1, le=5)
     enable_live_asr_load: bool = False
     enable_live_tts_load: bool = False
+    tts_accelerator: Literal["auto", "cpu_mt", "directml", "openvino_ir"] = "auto"
+    tts_clause_max_words: int = Field(default=6, ge=4, le=30)
+    default_persona_id: str = "aria_ops"
 
 
 class TransportSettings(BaseModel):
@@ -201,6 +204,12 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
         os.getenv("ENABLE_LIVE_TTS_LOAD"),
         bool(runtime_raw.get("enable_live_tts_load", False)),
     )
+    if "TTS_ACCELERATOR" in os.environ:
+        runtime_raw["tts_accelerator"] = os.getenv("TTS_ACCELERATOR", "auto").strip().lower()
+    if "TTS_CLAUSE_MAX_WORDS" in os.environ:
+        runtime_raw["tts_clause_max_words"] = int(os.environ["TTS_CLAUSE_MAX_WORDS"])
+    if "BOT_PERSONA_ID" in os.environ:
+        runtime_raw["default_persona_id"] = os.getenv("BOT_PERSONA_ID", "aria_ops").strip()
 
     transport_raw["livekit_url"] = os.getenv("LIVEKIT_URL", transport_raw.get("livekit_url", "ws://localhost:7880"))
     transport_raw["livekit_api_key"] = os.getenv("LIVEKIT_API_KEY", transport_raw.get("livekit_api_key", "devkey"))

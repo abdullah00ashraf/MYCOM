@@ -371,10 +371,10 @@ async def test_real_mediapipe_facelandmarker_whisper_and_librispeech_vad() -> No
     if face_path.exists() and task_path.exists():
         vc = VisualCuesExtractor(fps=2.0, landmarker_task_path=task_path)
         try:
-            if vc.backend == "mediapipe_facelandmarker":
+            if vc.backend.startswith("mediapipe_facelandmarker"):
                 rgb = np.asarray(Image.open(face_path).convert("RGB"), dtype=np.uint8)
                 cues = vc.process_rgb_frame(rgb, 100)
-                assert cues.backend == "mediapipe_landmarks"
+                assert cues.backend in ("mediapipe_landmarks", "mediapipe_video_blendshapes")
         finally:
             vc.close()
 
@@ -384,3 +384,33 @@ async def test_real_mediapipe_facelandmarker_whisper_and_librispeech_vad() -> No
         wav_i16, _ = sf.read(str(samples_dir / "librispeech_00.wav"), dtype="int16")
         upd = await asr.transcribe_chunk(wav_i16.tobytes(), is_final=True)
         assert "quilter" in upd.full_text.lower()
+
+
+def test_mediapipe_video_mode_blendshapes_and_monotonic_guard() -> None:
+    from pathlib import Path
+    from PIL import Image
+
+    face_path = Path("c:/Producttolaunch/MYCOM/benchmarks/samples/face_sample.png")
+    task_path = Path("c:/Producttolaunch/MYCOM/training/artifacts/face_landmarker.task")
+    if not face_path.exists() or not task_path.exists():
+        pytest.skip("MediaPipe face sample or task missing")
+
+    rgb = np.asarray(Image.open(face_path).convert("RGB"), dtype=np.uint8)
+    vc = VisualCuesExtractor(fps=2.0, landmarker_task_path=task_path)
+    try:
+        assert vc.backend == "mediapipe_facelandmarker_video"
+        outputs = []
+        for idx in range(10):
+            ts_ms = (idx + 1) * 500
+            outputs.append(vc.process_rgb_frame(rgb, ts_ms))
+        assert all(o.backend in ("mediapipe_video_blendshapes", "mediapipe_landmarks") for o in outputs)
+
+        # Out-of-order / duplicate timestamp MUST be safely dropped without crashing VIDEO mode
+        vc.reset()
+        _ = vc.process_rgb_frame(rgb, 4500)
+        assert vc.dropped_out_of_order_frames == 1
+        after = vc.process_rgb_frame(rgb, 5500)
+        assert vc.dropped_out_of_order_frames == 1
+        assert after.backend in ("mediapipe_video_blendshapes", "mediapipe_landmarks")
+    finally:
+        vc.close()

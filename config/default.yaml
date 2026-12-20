@@ -12,6 +12,9 @@ runtime:
   video_idle_fps: 1
   enable_live_asr_load: false
   enable_live_tts_load: false
+  tts_accelerator: "auto"
+  tts_clause_max_words: 6
+  default_persona_id: "aria_ops"
 
 transport:
   livekit_url: "ws://localhost:7880"

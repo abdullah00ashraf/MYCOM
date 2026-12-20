@@ -155,3 +155,24 @@ async def test_slot_conflict_supersede_without_lexical_cue_words() -> None:
     res4 = await reconciler.reconcile(dag4, "", "Check server C", timestamp_ms=2000)
     assert res4[0].operation == ReconciliationOp.NEW_INTENT
     assert dag4.snapshot().nodes[0].status == IntentStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_resolved_turn_never_superseded_within_reconciliation_window() -> None:
+    """E-01 regression: completed Turn 1 (RESOLVED) stays RESOLVED when Turn 2 arrives 8s later."""
+    reconciler = IntentReconciler(use_remote_llm=False, reconciliation_window_ms=15000.0)
+    dag = IntentDAGManager(session_id="resolved_guard")
+
+    await reconciler.reconcile(dag, "", "Check node A", timestamp_ms=10_000)
+    n1 = dag.snapshot().nodes[0]
+    dag.resolve_intent(n1.intent_id)
+    assert dag.snapshot().nodes[0].status == IntentStatus.RESOLVED
+
+    # Turn 2 arrives 8s later (within 15s window) with conflicting target_node
+    res2 = await reconciler.reconcile(dag, "", "Check node B", timestamp_ms=18_000)
+    snap = dag.snapshot()
+    assert res2[0].operation == ReconciliationOp.NEW_INTENT
+    assert snap.nodes[0].status == IntentStatus.RESOLVED
+    assert snap.nodes[0].superseded_by is None
+    assert snap.nodes[1].status == IntentStatus.ACTIVE
+    assert snap.nodes[1].entities["target_node"] == "node_b"

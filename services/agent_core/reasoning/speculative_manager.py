@@ -52,6 +52,7 @@ class SpeculativeManager:
         dag: IntentDAGManager,
         utterance: str,
         tool_outputs: dict[str, Any] | None = None,
+        extra_context: str = "",
     ) -> str:
         """Cancels stale draft if signature changed, otherwise starts async token prefetch."""
         sig = self.prompt_assembler.compute_context_signature(dag, utterance)
@@ -63,7 +64,12 @@ class SpeculativeManager:
 
         await self.cancel_prefetch()
 
-        messages = self.prompt_assembler.build_messages(store, dag, latest_user_utterance=utterance)
+        messages = self.prompt_assembler.build_messages(
+            store,
+            dag,
+            latest_user_utterance=utterance,
+            extra_context=extra_context,
+        )
         cancel_event = asyncio.Event()
         draft = SpeculativeDraft(
             signature=sig,
@@ -101,6 +107,7 @@ class SpeculativeManager:
         utterance: str,
         tool_outputs: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
+        extra_context: str = "",
     ) -> tuple[bool, list[str], float]:
         """Promotes matching speculative draft (cache hit) or streams fresh tokens.
 
@@ -126,7 +133,12 @@ class SpeculativeManager:
 
         # Signature diverged (e.g. post-pause SUPERSEDE) -> discard stale draft and stream fresh
         await self.cancel_prefetch()
-        messages = self.prompt_assembler.build_messages(store, dag, latest_user_utterance=utterance)
+        messages = self.prompt_assembler.build_messages(
+            store,
+            dag,
+            latest_user_utterance=utterance,
+            extra_context=extra_context,
+        )
         tokens: list[str] = []
         first_token_ms: float | None = None
         async for tok in self.llm_client.stream_response(
