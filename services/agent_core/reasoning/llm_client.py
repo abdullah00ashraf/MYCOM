@@ -55,7 +55,7 @@ class StreamingLLMClient:
 
     async def stream_response(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         dag: IntentDAGManager | None = None,
         tool_outputs: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
@@ -78,7 +78,7 @@ class StreamingLLMClient:
 
     async def _stream_vllm_sse(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         cancel_event: asyncio.Event | None,
     ) -> AsyncIterator[str]:
         payload = {
@@ -145,7 +145,7 @@ class StreamingLLMClient:
 
     def _compose_grounded_reply(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         dag: IntentDAGManager | None,
         tool_outputs: dict[str, Any],
     ) -> str:
@@ -160,7 +160,15 @@ class StreamingLLMClient:
         last_user = ""
         for msg in reversed(messages):
             if msg.get("role") == "user":
-                last_user = msg.get("content", "").strip()
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    last_user = " ".join(
+                        str(block.get("text", ""))
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "text"
+                    ).strip()
+                else:
+                    last_user = str(content).strip()
                 break
 
         if not last_user:

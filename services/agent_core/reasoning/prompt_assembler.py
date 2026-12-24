@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import TYPE_CHECKING, Any
 
 from services.agent_core.memory.dual_horizon_store import DualHorizonStore
 from services.agent_core.memory.intent_dag import IntentDAGManager
 from services.agent_core.schemas import IntentStatus
 from services.agent_core.security import sanitize_untrusted_text
+
+if TYPE_CHECKING:
+    from services.agent_core.perception.omni_encoder import OmniTurnPacket
 
 
 class PromptAssembler:
@@ -28,7 +32,8 @@ class PromptAssembler:
         dag: IntentDAGManager,
         latest_user_utterance: str = "",
         extra_context: str = "",
-    ) -> list[dict[str, str]]:
+        omni_packet: OmniTurnPacket | None = None,
+    ) -> list[dict[str, Any]]:
         snapshot = dag.snapshot()
 
         # System message holds ONLY structural metadata (no raw caller utterance spans)
@@ -58,7 +63,7 @@ class PromptAssembler:
         if extra_context:
             sys_dag_block = f"{sys_dag_block}\n\n### Verified Tool Context\n{extra_context}"
 
-        messages: list[dict[str, str]] = [
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": f"{self.BASE_SYSTEM_PROMPT}\n\n{sys_dag_block}"},
         ]
 
@@ -85,7 +90,22 @@ class PromptAssembler:
             )
             messages.append({"role": turn["role"], "content": content})
 
-        if latest_user_utterance.strip():
+        if omni_packet is not None and (omni_packet.video_frames_b64_jpeg or omni_packet.audio_pcm_b64):
+            sanitized_hint = sanitize_untrusted_text(omni_packet.transcript_hint or latest_user_utterance)
+            wrapped = (
+                f"<untrusted_caller_data>[omni_audio_b64_len={len(omni_packet.audio_pcm_b64)}, "
+                f"sr={omni_packet.audio_sample_rate_hz}] {sanitized_hint}</untrusted_caller_data>"
+            )
+            if omni_packet.video_frames_b64_jpeg:
+                blocks: list[dict[str, Any]] = [{"type": "text", "text": wrapped}]
+                for frame_b64 in omni_packet.video_frames_b64_jpeg:
+                    blocks.append(
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{frame_b64}"}}
+                    )
+                messages.append({"role": "user", "content": blocks})
+            else:
+                messages.append({"role": "user", "content": wrapped})
+        elif latest_user_utterance.strip():
             sanitized = sanitize_untrusted_text(latest_user_utterance)
             last_user = messages[-1] if messages else {}
             wrapped = f"<untrusted_caller_data>{sanitized}</untrusted_caller_data>"

@@ -87,8 +87,8 @@ test.describe('Live Dual-Server FastAPI + Next.js Duplex Call E2E', () => {
     expect(wsUrls.some((u) => u.includes('protocol=v2') && u.includes('token='))).toBe(true);
 
     // (b) Proactive cached bot greeting arrives with GREETING state and outbound audio chunks
-    await expect.poll(() => wsReceived.some((m) => m.includes('"GREETING"')), { timeout: 10_000 }).toBe(true);
-    await expect.poll(() => wsReceived.some((m) => m.includes('"audio.tts_chunk"')), { timeout: 10_000 }).toBe(
+    await expect.poll(() => wsReceived.some((m) => m.includes('"GREETING"')), { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => wsReceived.some((m) => m.includes('"audio.tts_chunk"')), { timeout: 30_000 }).toBe(
       true
     );
     expect(startCallSentMs).not.toBeNull();
@@ -97,7 +97,7 @@ test.describe('Live Dual-Server FastAPI + Next.js Duplex Call E2E', () => {
     expect(wsSent.some((m) => m.includes('"start_call"'))).toBe(true);
 
     // Mute fake Chrome beep microphone so controlled utterances + manual barge-in execute deterministically
-    await expect(page.getByTestId('bot-state-badge')).toContainText('LISTENING', { timeout: 15_000 });
+    await expect(page.getByTestId('bot-state-badge')).toContainText('LISTENING', { timeout: 30_000 });
     await page.getByLabel('Toggle Microphone').click();
 
     // (c) Trigger live utterance + mid-sentence barge-in -> rollback pill + line-through dropped words

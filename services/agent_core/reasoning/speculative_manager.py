@@ -108,6 +108,7 @@ class SpeculativeManager:
         tool_outputs: dict[str, Any] | None = None,
         cancel_event: asyncio.Event | None = None,
         extra_context: str = "",
+        omni_packet: Any | None = None,
     ) -> tuple[bool, list[str], float]:
         """Promotes matching speculative draft (cache hit) or streams fresh tokens.
 
@@ -116,7 +117,7 @@ class SpeculativeManager:
         t0 = time.perf_counter_ns()
         sig = self.prompt_assembler.compute_context_signature(dag, utterance)
 
-        if self._draft is not None and self._draft.signature == sig:
+        if self._draft is not None and self._draft.signature == sig and omni_packet is None:
             draft = self._draft
             self._draft = None
             # Wait briefly if prefetch started very recently so buffered tokens are ready
@@ -131,13 +132,14 @@ class SpeculativeManager:
             ttft_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
             return True, list(draft.tokens), round(ttft_ms, 3)
 
-        # Signature diverged (e.g. post-pause SUPERSEDE) -> discard stale draft and stream fresh
+        # Signature diverged (e.g. post-pause SUPERSEDE) or multimodal packet present -> stream fresh
         await self.cancel_prefetch()
         messages = self.prompt_assembler.build_messages(
             store,
             dag,
             latest_user_utterance=utterance,
             extra_context=extra_context,
+            omni_packet=omni_packet,
         )
         tokens: list[str] = []
         first_token_ms: float | None = None
