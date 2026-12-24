@@ -1,0 +1,80 @@
+{
+  "evaluation_split": "test_only_strict_episode_isolation",
+  "causal_zero_future_leakage": true,
+  "visual_modality_note": "audio_only_corpora_neutral_visual_priors",
+  "gated_hf_repos": {
+    "mundo-ai/turn-benchmark-dev": {
+      "status": "GATED",
+      "gated": true,
+      "note": "TurnBench gated dev split check"
+    },
+    "betterup/candor-full-duplex-bench": {
+      "status": "GATED",
+      "gated": true,
+      "note": "BetterUp gated CANDOR FDB check"
+    },
+    "anyreach-ai/dualturn-switchboard-turn-taking": {
+      "status": "AVAILABLE",
+      "gated": false,
+      "note": "Switchboard turn-taking repo availability check"
+    }
+  },
+  "fdb_v15_held_out": {
+    "user_backchannel_total": 13,
+    "user_backchannel_bypassed": 12,
+    "backchannel_firr_pct": 92.31,
+    "false_interrupt_rate_pct": 7.69,
+    "background_speech_total": 13,
+    "background_speech_rejected_pct": 100.0,
+    "talking_to_other_total": 19,
+    "talking_to_other_rejected_pct": 100.0
+  },
+  "turnbench_causal_int": {
+    "+0ms": {
+      "auc": 0.6893,
+      "balanced_accuracy": 0.5,
+      "samples": 78
+    },
+    "+200ms": {
+      "auc": 0.507,
+      "balanced_accuracy": 0.5,
+      "samples": 78
+    },
+    "+500ms": {
+      "auc": 0.9024,
+      "balanced_accuracy": 0.8077,
+      "samples": 78
+    }
+  },
+  "turnbench_causal_eot": {
+    "+0ms": {
+      "auc": 0.9172,
+      "balanced_accuracy": 0.8782,
+      "samples": 91
+    },
+    "+200ms": {
+      "auc": 0.8982,
+      "balanced_accuracy": 0.8782,
+      "samples": 91
+    },
+    "+500ms": {
+      "auc": 0.9243,
+      "balanced_accuracy": 0.9038,
+      "samples": 91
+    }
+  },
+  "ws_v2_disfluency_e2e": {
+    "ws_turns_executed": 3,
+    "all_turns_transitioned": true,
+    "barge_in_rollback_applied": true,
+    "barge_in_flush_ms": 0.006,
+    "final_active_intent_id": "int_02",
+    "final_queued_count": 0
+  },
+  "release_gates": {
+    "backchannel_false_interrupt_le_5pct": false,
+    "int_auc_200ms_ge_0_85": false,
+    "eot_auc_200ms_ge_0_85": true,
+    "ws_disfluency_e2e_passed": true
+  }
+}

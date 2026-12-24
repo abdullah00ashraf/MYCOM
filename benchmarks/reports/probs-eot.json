@@ -1,0 +1,932 @@
+{
+  "threshold_frozen": 0.62,
+  "summary": {
+    "+0ms": {
+      "auc": 0.9172,
+      "balanced_accuracy": 0.8782,
+      "samples": 91
+    },
+    "+200ms": {
+      "auc": 0.8982,
+      "balanced_accuracy": 0.8782,
+      "samples": 91
+    },
+    "+500ms": {
+      "auc": 0.9243,
+      "balanced_accuracy": 0.9038,
+      "samples": 91
+    }
+  },
+  "records": [
+    {
+      "episode_id": "fdb_bc:5_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:6_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.864764,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "fdb_bc:14_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.895699,
+        "200": 0.895699,
+        "500": 0.933099
+      }
+    },
+    {
+      "episode_id": "fdb_bc:16_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:18_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.989
+      }
+    },
+    {
+      "episode_id": "fdb_bc:19_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:64_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:67_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:71_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:75_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:93_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:96_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "fdb_bc:97_eot",
+      "source": "fdb_v15_context",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.901,
+        "200": 0.901,
+        "500": 0.9384
+      }
+    },
+    {
+      "episode_id": "disf:0001_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.378322
+      }
+    },
+    {
+      "episode_id": "disf:0001_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.796322
+      }
+    },
+    {
+      "episode_id": "disf:0002_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.475,
+        "200": 0.725,
+        "500": 0.725
+      }
+    },
+    {
+      "episode_id": "disf:0002_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.967,
+        "500": 0.764634
+      }
+    },
+    {
+      "episode_id": "disf:0007_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.541,
+        "200": 0.541,
+        "500": 0.5784
+      }
+    },
+    {
+      "episode_id": "disf:0007_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "disf:0012_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0012_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0014_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0014_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0023_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.541,
+        "200": 0.541,
+        "500": 0.5784
+      }
+    },
+    {
+      "episode_id": "disf:0023_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.989
+      }
+    },
+    {
+      "episode_id": "disf:0024_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0024_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.989,
+        "200": 0.989,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "disf:0025_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0025_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0027_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.473979,
+        "200": 0.473979,
+        "500": 0.473979
+      }
+    },
+    {
+      "episode_id": "disf:0027_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.450603,
+        "200": 0.450603,
+        "500": 0.387
+      }
+    },
+    {
+      "episode_id": "disf:0029_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0029_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0038_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.299,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0038_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0048_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0048_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0051_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.475,
+        "200": 0.475,
+        "500": 0.701997
+      }
+    },
+    {
+      "episode_id": "disf:0051_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.525997
+      }
+    },
+    {
+      "episode_id": "disf:0061_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.549
+      }
+    },
+    {
+      "episode_id": "disf:0061_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.967
+      }
+    },
+    {
+      "episode_id": "disf:0062_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.395959,
+        "200": 0.299,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0062_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.813959,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0070_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.571,
+        "200": 0.321,
+        "500": 0.321
+      }
+    },
+    {
+      "episode_id": "disf:0070_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0071_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.637,
+        "200": 0.637,
+        "500": 0.387
+      }
+    },
+    {
+      "episode_id": "disf:0071_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0072_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.716377,
+        "200": 0.541,
+        "500": 0.541
+      }
+    },
+    {
+      "episode_id": "disf:0072_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.892377,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0074_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0074_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0076_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0076_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0098_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "disf:0098_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "disf:0101_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.637,
+        "200": 0.637,
+        "500": 0.387
+      }
+    },
+    {
+      "episode_id": "disf:0101_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0102_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.901,
+        "200": 0.901,
+        "500": 0.901
+      }
+    },
+    {
+      "episode_id": "disf:0102_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.967
+      }
+    },
+    {
+      "episode_id": "disf:0104_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.387,
+        "200": 0.387,
+        "500": 0.4244
+      }
+    },
+    {
+      "episode_id": "disf:0104_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.739
+      }
+    },
+    {
+      "episode_id": "disf:0105_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.458281,
+        "200": 0.458281,
+        "500": 0.458281
+      }
+    },
+    {
+      "episode_id": "disf:0105_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.876281,
+        "200": 0.876281,
+        "500": 0.898281
+      }
+    },
+    {
+      "episode_id": "disf:0136_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.211,
+        "200": 0.211,
+        "500": 0.211
+      }
+    },
+    {
+      "episode_id": "disf:0136_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0137_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.549
+      }
+    },
+    {
+      "episode_id": "disf:0137_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.967
+      }
+    },
+    {
+      "episode_id": "disf:0158_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.332309
+      }
+    },
+    {
+      "episode_id": "disf:0158_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.750309
+      }
+    },
+    {
+      "episode_id": "disf:0167_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.725,
+        "200": 0.725,
+        "500": 0.682185
+      }
+    },
+    {
+      "episode_id": "disf:0167_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.924185
+      }
+    },
+    {
+      "episode_id": "disf:0168_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.730164,
+        "200": 0.730164,
+        "500": 0.565641
+      }
+    },
+    {
+      "episode_id": "disf:0168_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.906164,
+        "200": 0.906164,
+        "500": 0.741641
+      }
+    },
+    {
+      "episode_id": "disf:0176_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.299,
+        "500": 0.549
+      }
+    },
+    {
+      "episode_id": "disf:0176_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.717,
+        "500": 0.967
+      }
+    },
+    {
+      "episode_id": "disf:0190_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.399723
+      }
+    },
+    {
+      "episode_id": "disf:0190_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.817723
+      }
+    },
+    {
+      "episode_id": "disf:0202_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.483075,
+        "200": 0.483075,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0202_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.901075,
+        "200": 0.901075,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0203_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.549,
+        "200": 0.549,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0203_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0216_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.458827,
+        "200": 0.299,
+        "500": 0.549
+      }
+    },
+    {
+      "episode_id": "disf:0216_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.876827,
+        "200": 0.717,
+        "500": 0.967
+      }
+    },
+    {
+      "episode_id": "disf:0225_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.321,
+        "200": 0.321,
+        "500": 0.321
+      }
+    },
+    {
+      "episode_id": "disf:0225_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.717
+      }
+    },
+    {
+      "episode_id": "disf:0243_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.461,
+        "200": 0.461,
+        "500": 0.461
+      }
+    },
+    {
+      "episode_id": "disf:0243_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.989
+      }
+    },
+    {
+      "episode_id": "disf:0245_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.901,
+        "200": 0.901,
+        "500": 0.847084
+      }
+    },
+    {
+      "episode_id": "disf:0245_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.967,
+        "200": 0.967,
+        "500": 0.913084
+      }
+    },
+    {
+      "episode_id": "disf:0247_tp",
+      "source": "disfluency_speech",
+      "label": 0,
+      "scores_by_offset_ms": {
+        "0": 0.299,
+        "200": 0.299,
+        "500": 0.299
+      }
+    },
+    {
+      "episode_id": "disf:0247_eot",
+      "source": "disfluency_speech",
+      "label": 1,
+      "scores_by_offset_ms": {
+        "0": 0.717,
+        "200": 0.717,
+        "500": 0.717
+      }
+    }
+  ]
+}

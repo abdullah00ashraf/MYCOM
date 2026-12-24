@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Full-Duplex-Bench Report</title>
+<style>body{font-family:monospace;background:#090a0c;color:#e4e4e7;padding:24px}table{border-collapse:collapse;width:100%;max-width:720px;margin-top:16px}td,th{border:1px solid #27272a;padding:8px;text-align:left}</style>
+</head>
+<body>
+<h1>Full-Duplex Multimodal Agent Benchmark Report</h1>
+<p>Generated: 2026-12-24T18:23:42Z | Profile: cpu_only | CPU Gate: <strong>FAIL</strong> | Prod 350ms Gate: <strong>FAIL</strong></p>
+<table>
+  <tr><th>Metric Gate</th><th>Status</th></tr>
+  <tr><td>L_stop_p95_le_150ms</td><td style='color:#10b981'>PASS</td></tr><tr><td>FIRR_ge_90pct</td><td style='color:#10b981'>PASS</td></tr><tr><td>RAA_ge_96pct</td><td style='color:#10b981'>PASS</td></tr><tr><td>MCRS_ge_88pct</td><td style='color:#10b981'>PASS</td></tr><tr><td>text_turnaround_p95_le_300ms</td><td style='color:#ef4444'>FAIL</td></tr><tr><td>cached_opener_ttfa_p95_le_50ms</td><td style='color:#10b981'>PASS</td></tr><tr><td>tts_realtime_multiple_ge_1_5x</td><td style='color:#10b981'>PASS</td></tr><tr><td>multiclause_underrun_events_eq_0</td><td style='color:#10b981'>PASS</td></tr><tr><td>recovery_6s_ttl_passed</td><td style='color:#10b981'>PASS</td></tr><tr><td>voice_to_voice_dynamic_p95_le_350ms</td><td style='color:#ef4444'>FAIL</td></tr>
+</table>
+<h2>Measured Metrics</h2>
+<ul>
+  <li>L_stop P50 / P95: 0.551 ms / 1.0596 ms</li>
+  <li>FIRR: 100.0% (12/12)</li>
+  <li>RAA Exact / +/-1 word: 100.0% / 100.0% (openvino_ir)</li>
+  <li>TTS Real-Time Multiple: 1.89x | Multi-clause Underruns: 0</li>
+  <li>MCRS: 100.0% (5/5)</li>
+  <li>Text Turnaround P50 / P95: 12726.301 ms / 14795.9 ms</li>
+  <li>Cached Opener TTFA P50 / P95: 0.055 ms / 0.063 ms</li>
+  <li>Dynamic Clause-1 Voice-to-Voice TTFA P50 / P95: 14299.341 ms / 16354.59 ms</li>
+</ul>
+</body>
+</html>

@@ -1,0 +1,96 @@
+{
+  "run_dir": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run",
+  "updated_utc": "2026-12-24T18:34:56Z",
+  "stages": {
+    "tts_bucket_probe": {
+      "name": "tts_bucket_probe",
+      "status": "PASS",
+      "duration_sec": 307.1,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\tts_bucket_probe.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "hf_dataset_sync": {
+      "name": "hf_dataset_sync",
+      "status": "PASS",
+      "duration_sec": 2.23,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\hf_dataset_sync.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "train_and_export_onnx": {
+      "name": "train_and_export_onnx",
+      "status": "PASS",
+      "duration_sec": 43.18,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\train_and_export_onnx.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "turnbench_fdb_eval": {
+      "name": "turnbench_fdb_eval",
+      "status": "PASS",
+      "duration_sec": 27.95,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\turnbench_fdb_eval.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "loopback_duplex_bench": {
+      "name": "loopback_duplex_bench",
+      "status": "PASS",
+      "duration_sec": 128.83,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\loopback_duplex_bench.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "ollama_duplex_bench": {
+      "name": "ollama_duplex_bench",
+      "status": "PASS",
+      "duration_sec": 368.46,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\ollama_duplex_bench.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "web_client_qa": {
+      "name": "web_client_qa",
+      "status": "PASS",
+      "duration_sec": 114.74,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\web_client_qa.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "livekit_redis_resilience": {
+      "name": "livekit_redis_resilience",
+      "status": "BLOCKED_ENV",
+      "duration_sec": 0.0,
+      "exit_code": null,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\livekit_redis_resilience.log",
+      "note": "Docker daemon stopped (run with --allow-docker-autostart or start Docker Desktop)",
+      "metrics": {}
+    },
+    "preflight": {
+      "name": "preflight",
+      "status": "PASS",
+      "duration_sec": 8.46,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\preflight.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    },
+    "pytest_full": {
+      "name": "pytest_full",
+      "status": "PASS",
+      "duration_sec": 150.7,
+      "exit_code": 0,
+      "log_path": "C:\\Producttolaunch\\MYCOM\\audit_artifacts\\overnight\\overnight_final_run\\logs\\pytest_full.log",
+      "note": "Completed cleanly",
+      "metrics": {}
+    }
+  }
+}

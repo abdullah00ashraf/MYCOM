@@ -1,0 +1,25 @@
+{
+  "timestamp_utc": "2026-12-24T18:32:11Z",
+  "workspace_root": "C:\\Producttolaunch\\MYCOM",
+  "cpu_count": 12,
+  "total_ram_gb": 15.7,
+  "available_ram_gb": 6.66,
+  "free_disk_gb": 29.4,
+  "nvidia_gpu": null,
+  "docker_cli_present": true,
+  "docker_daemon_running": false,
+  "ollama_running": true,
+  "ollama_models": [
+    "gemma2:latest",
+    "llama3.2:3b",
+    "llama3:latest"
+  ],
+  "hf_authenticated_user": "abdullahashraf122",
+  "livekit_sdk_installed": true,
+  "redis_pkg_installed": true,
+  "hf_cache_mb": 178.15,
+  "oversized_files": [],
+  "secret_hits": [],
+  "gitignore_ok": true,
+  "passed": true
+}

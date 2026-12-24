@@ -1,0 +1,119 @@
+{
+  "timestamp_utc": "2026-12-24T18:23:42Z",
+  "hardware_profile": "cpu_only",
+  "llm_mode": "LOCAL_OLLAMA_CPU",
+  "tts_backend": "openvino_ir",
+  "ov_device_active": "CPU",
+  "cpu_local_gate": false,
+  "production_350ms_gate": false,
+  "all_gates_passed": false,
+  "gates": {
+    "L_stop_p95_le_150ms": true,
+    "FIRR_ge_90pct": true,
+    "RAA_ge_96pct": true,
+    "MCRS_ge_88pct": true,
+    "text_turnaround_p95_le_300ms": false,
+    "cached_opener_ttfa_p95_le_50ms": true,
+    "tts_realtime_multiple_ge_1_5x": true,
+    "multiclause_underrun_events_eq_0": true,
+    "recovery_6s_ttl_passed": true,
+    "voice_to_voice_dynamic_p95_le_350ms": false
+  },
+  "frantic_caller": {
+    "total_backchannel_noise_events": 12,
+    "true_backchannels_bypassed": 12,
+    "firr_pct": 100.0,
+    "barge_in_stop_latencies_ms": [
+      0.6838,
+      0.551,
+      0.6516,
+      0.6574,
+      1.1536,
+      0.5504,
+      0.6519,
+      0.5513,
+      1.5751,
+      0.5648,
+      0.5305,
+      0.5143,
+      0.5918,
+      0.558,
+      0.5162,
+      0.5089,
+      0.5401,
+      0.5162,
+      0.6153,
+      0.5857,
+      0.5054,
+      0.5253,
+      0.5371,
+      0.5173,
+      0.5506
+    ],
+    "stop_p50_ms": 0.551,
+    "stop_p95_ms": 1.0596,
+    "multi_context_trials": 5,
+    "multi_context_passed": 5,
+    "mcrs_pct": 100.0,
+    "recovery_passed": true
+  },
+  "rollback_accuracy": {
+    "backend": "openvino_ir",
+    "ov_device": "CPU",
+    "num_trials": 10,
+    "exact_matches": 10,
+    "within_one_word_matches": 10,
+    "raa_exact_pct": 100.0,
+    "raa_within_one_pct": 100.0,
+    "mean_flush_ms": 0.0028,
+    "realtime_multiple": 1.89,
+    "ttfa_p50_ms": 1355.28,
+    "ttfa_p95_ms": 1544.93,
+    "underrun_events": 0,
+    "non_silent_verified": true
+  },
+  "turnaround_latency": {
+    "trials": 5,
+    "llm_mode": "LOCAL_OLLAMA_CPU",
+    "model": "llama3.2:3b",
+    "speculative_cache_hits": 0,
+    "text_turnaround_ms": {
+      "p50_ms": 12726.301,
+      "p95_ms": 14795.9
+    },
+    "voice_to_voice_ttfa_ms": {
+      "cached_opener_ttfa_ms": {
+        "samples": 5,
+        "p50_ms": 0.055,
+        "p95_ms": 0.063
+      },
+      "dynamic_clause1_ttfa_ms": {
+        "samples": 5,
+        "p50_ms": 14299.341,
+        "p95_ms": 16354.59
+      }
+    }
+  },
+  "ollama_gemma2_comparison": {
+    "trials": 5,
+    "llm_mode": "LOCAL_OLLAMA_CPU",
+    "model": "gemma2:latest",
+    "speculative_cache_hits": 0,
+    "text_turnaround_ms": {
+      "p50_ms": 11277.657,
+      "p95_ms": 12994.931
+    },
+    "voice_to_voice_ttfa_ms": {
+      "cached_opener_ttfa_ms": {
+        "samples": 5,
+        "p50_ms": 0.07,
+        "p95_ms": 0.078
+      },
+      "dynamic_clause1_ttfa_ms": {
+        "samples": 5,
+        "p50_ms": 13420.209,
+        "p95_ms": 14285.412
+      }
+    }
+  }
+}

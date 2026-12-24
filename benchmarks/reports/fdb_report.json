@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-20T15:20:03Z",
+  "timestamp_utc": "2026-12-24T18:17:16Z",
   "hardware_profile": "cpu_only",
   "llm_mode": "LOCAL_SSE_LOOPBACK",
   "tts_backend": "openvino_ir",
@@ -24,34 +24,34 @@
     "true_backchannels_bypassed": 12,
     "firr_pct": 100.0,
     "barge_in_stop_latencies_ms": [
-      0.6108,
-      0.5441,
-      0.5122,
-      0.5187,
-      0.5302,
-      0.5727,
-      0.4944,
-      0.5618,
-      0.8377,
-      0.5518,
-      0.5018,
-      0.5904,
-      0.5435,
-      0.5417,
-      0.5502,
-      0.4994,
-      0.5764,
-      0.5184,
-      0.566,
-      0.4769,
-      0.5144,
-      0.4831,
-      0.5012,
-      0.4996,
-      0.5387
+      0.6059,
+      0.5179,
+      0.5792,
+      0.5076,
+      0.5067,
+      0.5232,
+      0.5354,
+      0.5545,
+      0.5197,
+      0.501,
+      0.507,
+      0.5084,
+      0.6382,
+      0.555,
+      0.506,
+      0.4763,
+      0.4886,
+      0.5232,
+      0.7599,
+      0.5273,
+      1.0601,
+      1.1175,
+      0.5179,
+      0.554,
+      1.0233
     ],
-    "stop_p50_ms": 0.5387,
-    "stop_p95_ms": 0.6067,
+    "stop_p50_ms": 0.5232,
+    "stop_p95_ms": 1.0527,
     "multi_context_trials": 5,
     "multi_context_passed": 5,
     "mcrs_pct": 100.0,
@@ -65,31 +65,32 @@
     "within_one_word_matches": 10,
     "raa_exact_pct": 100.0,
     "raa_within_one_pct": 100.0,
-    "mean_flush_ms": 0.0022,
-    "realtime_multiple": 2.42,
-    "ttfa_p50_ms": 1040.43,
-    "ttfa_p95_ms": 1215.95,
+    "mean_flush_ms": 0.0029,
+    "realtime_multiple": 2.17,
+    "ttfa_p50_ms": 1185.63,
+    "ttfa_p95_ms": 1311.09,
     "underrun_events": 0,
     "non_silent_verified": true
   },
   "turnaround_latency": {
     "trials": 6,
     "llm_mode": "LOCAL_SSE_LOOPBACK",
+    "model": "Qwen/Qwen2.5-14B-Instruct-AWQ",
     "speculative_cache_hits": 0,
     "text_turnaround_ms": {
-      "p50_ms": 9.688,
-      "p95_ms": 10.519
+      "p50_ms": 8.065,
+      "p95_ms": 10.603
     },
     "voice_to_voice_ttfa_ms": {
       "cached_opener_ttfa_ms": {
         "samples": 5,
-        "p50_ms": 0.074,
-        "p95_ms": 0.084
+        "p50_ms": 0.042,
+        "p95_ms": 0.055
       },
       "dynamic_clause1_ttfa_ms": {
         "samples": 6,
-        "p50_ms": 974.018,
-        "p95_ms": 1147.277
+        "p50_ms": 1153.054,
+        "p95_ms": 1235.099
       }
     }
   }
