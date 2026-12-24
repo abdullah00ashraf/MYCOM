@@ -47,3 +47,7 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 kernel.errors.txt
+audit_artifacts/deploy_receipts/
+audit_artifacts/notifications.jsonl
+audit_artifacts/overnight/*/logs/
+logs/

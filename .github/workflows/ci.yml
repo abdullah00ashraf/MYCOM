@@ -1,0 +1,62 @@
+name: MYCOM CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  python-qa:
+    name: Python Hygiene, Unit & Integration QA
+    runs-on: ubuntu-latest
+    env:
+      INFERENCE_NUM_THREADS: "2"
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      TORCH_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install runtime and dev/rtc extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,rtc]"
+      - name: Pre-flight workspace security & size check
+        run: python -m automation.preflight --ci
+      - name: Syntax & bytecode compilation check
+        run: python -m compileall -q services tests benchmarks automation training
+      - name: Run full pytest unit and integration suite
+        run: python -m pytest -v tests/unit tests/integration
+
+  web-client-qa:
+    name: Next.js Typecheck, Vitest, Build & Playwright Replay E2E
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web_client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: web_client/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+      - name: Vitest unit suite
+        run: npx vitest run
+      - name: Production build
+        run: npm run build
+      - name: Install Chromium for Playwright E2E
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright contract replay scenarios
+        env:
+          CI: "true"
+        run: npx playwright test e2e/replay_scenarios.spec.ts --reporter=list
