@@ -66,6 +66,7 @@ class ReasoningSettings(BaseModel):
     speculative_prefetch_enabled: bool = True
     pause_prefetch_min_silence_ms: float = Field(default=250.0, ge=50.0)
     llm_timeout_sec: float = Field(default=15.0, gt=0.5)
+    reconciler_timeout_ms: float = Field(default=25.0, ge=5.0, le=30000.0)
     max_tokens: int = Field(default=320, ge=16)
     temperature: float = Field(default=0.3, ge=0.0, le=2.0)
     primary_url: str = "http://vllm-primary:8000/v1"
@@ -244,6 +245,8 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
     reasoning_raw["primary_model"] = os.getenv("VLLM_PRIMARY_MODEL", reasoning_raw["primary_model"])
     reasoning_raw["reconciler_url"] = os.getenv("VLLM_RECONCILER_URL", reasoning_raw["reconciler_url"])
     reasoning_raw["reconciler_model"] = os.getenv("VLLM_RECONCILER_MODEL", reasoning_raw["reconciler_model"])
+    if "RECONCILER_TIMEOUT_MS" in os.environ:
+        reasoning_raw["reconciler_timeout_ms"] = float(os.environ["RECONCILER_TIMEOUT_MS"])
 
     vad_cfg = thresholds_yaml.get("vad", {})
     int_cfg = dict(thresholds_yaml.get("interrupt_score", {}))

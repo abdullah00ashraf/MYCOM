@@ -36,6 +36,8 @@ class WhisperStreamingASR(BaseStreamingASR):
         language: str = "en",
         load_model: bool = False,
         download_root: str | Path | None = None,
+        decode_interval_ms: float = 240.0,
+        max_buffer_sec: float = 12.0,
     ) -> None:
         self.model_id = model_id
         self.device = device
@@ -43,9 +45,14 @@ class WhisperStreamingASR(BaseStreamingASR):
         self.sample_rate_hz = sample_rate_hz
         self.language = language
         self.download_root = Path(download_root) if download_root is not None else DEFAULT_WHISPER_CACHE
+        self.decode_interval_ms = max(20.0, float(decode_interval_ms))
+        self.max_buffer_bytes = max(3200, int(max_buffer_sec * sample_rate_hz * 2))
         self._agreement = LocalAgreementBuffer(k=local_agreement_k)
         self._pcm_buffer = bytearray()
         self._model = None
+        self._decode_lock = asyncio.Lock()
+        self._last_decode_ms: float = 0.0
+        self._last_hypothesis_text: str = ""
 
         if load_model and HAS_FASTER_WHISPER:
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
@@ -63,9 +70,15 @@ class WhisperStreamingASR(BaseStreamingASR):
     def model_loaded(self) -> bool:
         return self._model is not None
 
+    @property
+    def has_audio(self) -> bool:
+        return len(self._pcm_buffer) >= int(0.16 * self.sample_rate_hz) * 2
+
     def reset(self) -> None:
         self._pcm_buffer.clear()
         self._agreement.reset()
+        self._last_decode_ms = 0.0
+        self._last_hypothesis_text = ""
 
     def feed_external_hypothesis(self, hypothesis: str, is_final: bool = False) -> TranscriptUpdate:
         """Accepts a hypothesis string (e.g. Web Speech API or test stream) into LocalAgreement-2."""
@@ -83,6 +96,10 @@ class WhisperStreamingASR(BaseStreamingASR):
         t0 = time.perf_counter_ns()
         if pcm_s16le:
             self._pcm_buffer.extend(pcm_s16le)
+            if len(self._pcm_buffer) > self.max_buffer_bytes:
+                trim = len(self._pcm_buffer) - self.max_buffer_bytes
+                trim += trim % 2
+                del self._pcm_buffer[:trim]
 
         if self._model is None:
             # No local Whisper weights mounted; emit stabilized state without fabricating words
@@ -99,15 +116,28 @@ class WhisperStreamingASR(BaseStreamingASR):
             elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
             return TranscriptUpdate(
                 committed_text=self._agreement.committed_text,
-                hypothesis_text="",
+                hypothesis_text=self._last_hypothesis_text,
                 is_final=False,
                 latency_ms=round(elapsed_ms, 3),
             )
 
-        def _run_whisper() -> str:
+        now_ms = time.monotonic() * 1000.0
+        if not is_final and (
+            self._decode_lock.locked()
+            or (self._last_decode_ms > 0.0 and (now_ms - self._last_decode_ms) < self.decode_interval_ms)
+        ):
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return TranscriptUpdate(
+                committed_text=self._agreement.committed_text,
+                hypothesis_text=self._last_hypothesis_text,
+                is_final=False,
+                latency_ms=round(elapsed_ms, 3),
+            )
+
+        def _run_whisper(samples: np.ndarray) -> str:
             assert self._model is not None
             segments, _ = self._model.transcribe(
-                audio,
+                samples,
                 language=self.language,
                 beam_size=1,
                 vad_filter=False,
@@ -115,12 +145,23 @@ class WhisperStreamingASR(BaseStreamingASR):
             )
             return " ".join(seg.text.strip() for seg in segments).strip()
 
-        hypothesis = await asyncio.to_thread(_run_whisper)
-        update = self._agreement.push_hypothesis(hypothesis, is_final=is_final)
-        elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-        return TranscriptUpdate(
-            committed_text=update.committed_text,
-            hypothesis_text=update.hypothesis_text,
-            is_final=update.is_final,
-            latency_ms=round(elapsed_ms, 3),
-        )
+        async with self._decode_lock:
+            self._last_decode_ms = time.monotonic() * 1000.0
+            snap = np.frombuffer(bytes(self._pcm_buffer), dtype=np.int16).astype(np.float32) / 32768.0
+            if snap.size == 0:
+                return TranscriptUpdate(
+                    committed_text=self._agreement.committed_text,
+                    hypothesis_text=self._last_hypothesis_text,
+                    is_final=is_final,
+                    latency_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+                )
+            hypothesis = await asyncio.to_thread(_run_whisper, snap)
+            update = self._agreement.push_hypothesis(hypothesis, is_final=is_final)
+            self._last_hypothesis_text = update.hypothesis_text
+            elapsed_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return TranscriptUpdate(
+                committed_text=update.committed_text,
+                hypothesis_text=update.hypothesis_text,
+                is_final=update.is_final,
+                latency_ms=round(elapsed_ms, 3),
+            )

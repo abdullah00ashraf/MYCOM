@@ -243,6 +243,7 @@ class CallingAgentSession:
             reconciler_url=self.config.reasoning.reconciler_url,
             reconciler_model=self.config.reasoning.reconciler_model,
             use_remote_llm=resolved_remote_llm,
+            timeout_ms=self.config.reasoning.reconciler_timeout_ms,
         )
         self.checkpoint = checkpoint_store or RedisCheckpointStore(
             redis_url=self.config.memory.redis_url,
@@ -734,7 +735,14 @@ class CallingAgentSession:
             asr_update = self.asr.feed_external_hypothesis(transcript_hint)
             self._partial_transcript_buf = asr_update.full_text
         else:
-            asr_update = await self.asr.transcribe_chunk(pcm_s16le)
+            should_finalize_asr = (
+                self.asr.model_loaded
+                and self.asr.has_audio
+                and self.agent_state != AgentSpeechState.SPEAKING
+                and not vad_res.is_speech
+                and vad_res.silence_duration_ms >= self.config.arbitrator.eot_score.min_pause_eval_ms
+            )
+            asr_update = await self.asr.transcribe_chunk(pcm_s16le, is_final=should_finalize_asr)
             if asr_update.full_text:
                 self._partial_transcript_buf = asr_update.full_text
         asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
@@ -918,8 +926,9 @@ class CallingAgentSession:
                     if rec.task is not None:
                         await rec.task
 
+            omni_packet = None
             if self.config.runtime.execution_mode == "omni":
-                _ = self.omni_encoder.build_packet(self.session_id, transcript_hint=utterance)
+                omni_packet = self.omni_encoder.build_packet(self.session_id, transcript_hint=utterance)
 
             dag_snapshot = self.dag.snapshot()
             await self.bus.publish(Plane.DATA, "telemetry.intent_dag", dag_snapshot)
@@ -945,6 +954,7 @@ class CallingAgentSession:
                     utterance=utterance,
                     tool_outputs=self.tools.all_results(),
                     extra_context=behavior_context,
+                    omni_packet=omni_packet,
                 )
             finally:
                 self.timers.cancel_ttft_watchdog()
@@ -1526,6 +1536,7 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
     if protocol not in ("v1", "v2"):
         protocol = "v1"
 
+    await websocket.accept()
     session = await asyncio.to_thread(
         CallingAgentSession,
         session_id=session_id or str(uuid.uuid4()),
@@ -1534,7 +1545,6 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
         protocol_version=protocol,
         opener_cache=_SHARED_OPENER_CACHE,
     )
-    await websocket.accept()
     _SESSIONS[session.session_id] = session
     ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
 

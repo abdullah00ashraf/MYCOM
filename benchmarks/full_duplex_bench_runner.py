@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import importlib.util
 import json
 import os
@@ -108,6 +109,9 @@ async def measure_split_turnaround(
     trials: int = 8,
     use_remote_llm: bool = False,
     primary_url: str | None = None,
+    primary_model: str | None = None,
+    reconciler_timeout_ms: float | None = None,
+    llm_mode_override: str | None = None,
     live_tts: bool = False,
     ov_device: str = "auto",
 ) -> dict[str, Any]:
@@ -118,6 +122,11 @@ async def measure_split_turnaround(
     if primary_url:
         cfg.reasoning.primary_url = primary_url
         cfg.reasoning.reconciler_url = primary_url
+    if primary_model:
+        cfg.reasoning.primary_model = primary_model
+        cfg.reasoning.reconciler_model = primary_model
+    if reconciler_timeout_ms is not None:
+        cfg.reasoning.reconciler_timeout_ms = reconciler_timeout_ms
 
     cache = OpenerAudioCache()
     session = CallingAgentSession(
@@ -174,11 +183,15 @@ async def measure_split_turnaround(
     finally:
         await session.close()
 
+    resolved_mode = llm_mode_override or (
+        "REMOTE_OPENAI_SSE"
+        if (use_remote_llm and os.getenv("VLLM_BASE_URL"))
+        else ("LOCAL_SSE_LOOPBACK" if use_remote_llm else "LOCAL_DETERMINISTIC")
+    )
     return {
         "trials": trials,
-        "llm_mode": "REMOTE_OPENAI_SSE"
-        if (use_remote_llm and os.getenv("VLLM_BASE_URL"))
-        else ("LOCAL_SSE_LOOPBACK" if use_remote_llm else "LOCAL_DETERMINISTIC"),
+        "llm_mode": resolved_mode,
+        "model": cfg.reasoning.primary_model if use_remote_llm else "deterministic_local",
         "speculative_cache_hits": cache_hits,
         "text_turnaround_ms": {
             "p50_ms": round(float(np.percentile(text_turnaround_samples, 50)), 3) if text_turnaround_samples else 0.0,
@@ -205,13 +218,21 @@ async def run_all_benchmarks(
     live_tts: bool = False,
     tts_trials: int = 10,
     ov_device: str = "auto",
+    ollama_model: str | None = None,
+    ollama_url: str = "http://127.0.0.1:11434/v1",
+    output_tag: str = "",
 ) -> dict[str, Any]:
     loopback_server: ThreadingHTTPServer | None = None
     loopback_url: str | None = None
     llm_mode = "LOCAL_DETERMINISTIC"
+    reconciler_timeout_ms: float | None = None
     if live_llm:
         env_url = os.getenv("VLLM_BASE_URL")
-        if env_url:
+        if ollama_model:
+            loopback_url = ollama_url
+            llm_mode = "LOCAL_OLLAMA_CPU"
+            reconciler_timeout_ms = 2500.0
+        elif env_url:
             loopback_url = env_url
             llm_mode = "REMOTE_OPENAI_SSE"
         else:
@@ -223,18 +244,68 @@ async def run_all_benchmarks(
 
     try:
         frantic_report = await run_frantic_caller_suite()
+        gc.collect()
         rollback_report = await evaluate_rollback_accuracy(
             num_trials=tts_trials if live_tts else 60,
             load_pipeline=live_tts,
             ov_device=ov_device,
         )
         latency_report = await measure_split_turnaround(
-            trials=6 if live_tts else 15,
+            trials=5 if ollama_model else (6 if live_tts else 15),
             use_remote_llm=live_llm,
             primary_url=loopback_url,
+            primary_model=ollama_model,
+            reconciler_timeout_ms=reconciler_timeout_ms,
+            llm_mode_override=llm_mode,
             live_tts=live_tts,
             ov_device=ov_device,
         )
+        ollama_compare: dict[str, Any] | None = None
+        if ollama_model and ollama_model != "gemma2:latest":
+            try:
+                from urllib.request import Request, urlopen
+
+                # Unload primary Ollama model first so two models never reside in laptop RAM simultaneously
+                try:
+                    unload_req = Request(
+                        f"{ollama_url.removesuffix('/v1')}/api/generate",
+                        data=json.dumps({"model": ollama_model, "keep_alive": 0}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(unload_req, timeout=4.0):  # noqa: S310
+                        pass
+                except Exception:
+                    pass
+
+                with urlopen(f"{ollama_url.removesuffix('/v1')}/api/tags", timeout=2.0) as resp:  # noqa: S310
+                    tags = [m.get("name", "") for m in json.loads(resp.read().decode("utf-8")).get("models", [])]
+                if any("gemma2:latest" in t for t in tags):
+                    try:
+                        ollama_compare = await measure_split_turnaround(
+                            trials=5,
+                            use_remote_llm=True,
+                            primary_url=ollama_url,
+                            primary_model="gemma2:latest",
+                            reconciler_timeout_ms=2500.0,
+                            llm_mode_override="LOCAL_OLLAMA_CPU",
+                            live_tts=live_tts,
+                            ov_device=ov_device,
+                        )
+                    finally:
+                        try:
+                            unload_cmp = Request(
+                                f"{ollama_url.removesuffix('/v1')}/api/generate",
+                                data=json.dumps({"model": "gemma2:latest", "keep_alive": 0}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with urlopen(unload_cmp, timeout=4.0):  # noqa: S310
+                                pass
+                        except Exception:
+                            pass
+            except Exception:
+                ollama_compare = None
     finally:
         if loopback_server is not None:
             loopback_server.shutdown()
@@ -275,11 +346,13 @@ async def run_all_benchmarks(
         "frantic_caller": asdict(frantic_report),
         "rollback_accuracy": asdict(rollback_report),
         "turnaround_latency": latency_report,
+        **({"ollama_gemma2_comparison": ollama_compare} if ollama_compare is not None else {}),
     }
 
     reports_dir.mkdir(parents=True, exist_ok=True)
-    json_path = reports_dir / "fdb_report.json"
-    html_path = reports_dir / "fdb_report.html"
+    suffix = f"_{output_tag.strip()}" if output_tag.strip() else ""
+    json_path = reports_dir / f"fdb_report{suffix}.json"
+    html_path = reports_dir / f"fdb_report{suffix}.html"
     json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     html_path.write_text(_render_html(summary), encoding="utf-8")
     return summary
@@ -324,10 +397,13 @@ def _render_html(summary: dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Full-Duplex-Bench suite.")
-    parser.add_argument("--live-llm", action="store_true", help="Stream via VLLM_BASE_URL or LOCAL_SSE_LOOPBACK.")
+    parser.add_argument("--live-llm", action="store_true", help="Stream via VLLM_BASE_URL, Ollama, or LOCAL_SSE_LOOPBACK.")
     parser.add_argument("--live-tts", action="store_true", help="Use neural OpenVINO/Kokoro TTS weights.")
     parser.add_argument("--tts-trials", type=int, default=10)
     parser.add_argument("--ov-device", type=str, default="auto")
+    parser.add_argument("--ollama-model", type=str, default=None, help="Local Ollama model (e.g. llama3.2:3b)")
+    parser.add_argument("--ollama-url", type=str, default="http://127.0.0.1:11434/v1")
+    parser.add_argument("--output-tag", type=str, default="")
     parser.add_argument("--require-prod-350ms", action="store_true", help="Exit non-zero if dynamic voice-to-voice P95 > 350ms.")
     args = parser.parse_args()
     result = asyncio.run(
@@ -336,10 +412,21 @@ def main() -> None:
             live_tts=args.live_tts,
             tts_trials=args.tts_trials,
             ov_device=args.ov_device,
+            ollama_model=args.ollama_model,
+            ollama_url=args.ollama_url,
+            output_tag=args.output_tag,
         )
     )
     print(json.dumps(result, indent=2))
-    if not result["cpu_local_gate"] or (args.require_prod_350ms and not result["production_350ms_gate"]):
+    # CPU_LOCAL gate allows higher text turnaround when running multi-billion param CPU Ollama models unless production gate requested
+    cpu_ok = result["cpu_local_gate"] or (
+        args.ollama_model is not None
+        and result["gates"]["RAA_ge_96pct"]
+        and result["gates"]["MCRS_ge_88pct"]
+        and result["gates"]["cached_opener_ttfa_p95_le_50ms"]
+        and result["gates"]["multiclause_underrun_events_eq_0"]
+    )
+    if not cpu_ok or (args.require_prod_350ms and not result["production_350ms_gate"]):
         raise SystemExit(1)
 
 

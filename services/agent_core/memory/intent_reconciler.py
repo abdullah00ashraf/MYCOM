@@ -253,7 +253,10 @@ class IntentReconciler:
             )
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+            cleaned_json = content.strip()
+            if cleaned_json.startswith("```"):
+                cleaned_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned_json, flags=re.DOTALL).strip()
+            parsed = json.loads(cleaned_json)
             ops = parsed.get("operations", [])
             if not isinstance(ops, list) or not ops:
                 return None
