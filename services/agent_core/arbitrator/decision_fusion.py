@@ -155,6 +155,24 @@ class DecisionFusion:
             ts=ts,
         )
 
+    _PURE_BACKCHANNEL_TOKENS = frozenset({
+        "uh", "huh", "uh-huh", "mm", "hmm", "mm-hmm", "mhm",
+        "yeah", "yes", "yep", "ok", "okay", "right", "sure",
+        "i", "see", "got", "it", "alright", "exactly", "indeed",
+    })
+
+    def _is_pure_backchannel_phrase(self, text: str) -> bool:
+        if not text:
+            return False
+        tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9'-]+", text)]
+        if not tokens or len(tokens) > 4:
+            return False
+        if self._stop_pattern and self._stop_pattern.search(text):
+            return False
+        if _SOFT_CORRECTION_PATTERN.search(text):
+            return False
+        return all(tok in self._PURE_BACKCHANNEL_TOKENS for tok in tokens)
+
     def _evaluate_while_agent_speaking(
         self,
         vad: VADFrameResult,
@@ -167,6 +185,7 @@ class DecisionFusion:
         has_stop_token = bool(text and self._stop_pattern and self._stop_pattern.search(text))
         has_affirmative = bool(text and self._backchannel_pattern and self._backchannel_pattern.search(text))
         has_soft_correction = bool(text and _SOFT_CORRECTION_PATTERN.search(text))
+        pure_backchannel = self._is_pure_backchannel_phrase(text) and vad.speech_duration_ms <= 1200.0
 
         # Gate on active speech, visual nod, or live-energy imperative stop (avoids 32ms VAD window lag on "wait"/"stop")
         live_stop_onset = has_stop_token and prosody.rel_energy >= 1.4
@@ -190,6 +209,11 @@ class DecisionFusion:
                 eou_prob=eou_prob,
             )
 
+        w = self.settings.interrupt_score
+        if pure_backchannel:
+            interrupt_score = min(interrupt_score * 0.45, w.theta_backchannel_max - 0.04)
+            has_affirmative = True
+
         signals = ArbitrationSignals(
             vad_prob=vad.vad_prob,
             speech_duration_ms=vad.speech_duration_ms,
@@ -203,7 +227,6 @@ class DecisionFusion:
             eot_score=0.0,
         )
 
-        w = self.settings.interrupt_score
         if has_stop_token or interrupt_score >= w.theta_hard_barge_in:
             confidence = 0.96 if has_stop_token else min(0.99, max(0.70, interrupt_score))
             return TurnArbitrationDecision(

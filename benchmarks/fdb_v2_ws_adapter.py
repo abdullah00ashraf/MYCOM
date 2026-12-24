@@ -34,7 +34,7 @@ async def run_fdb_v2_examiner_session(
     full_url = f"{ws_url}{sep}protocol=v2&token={token}"
     traces: list[FDBTurnTrace] = []
 
-    async with websockets.connect(full_url) as ws:
+    async with websockets.connect(full_url, open_timeout=30.0) as ws:
         # Drain initial handshake state (CONNECTING -> LISTENING)
         for _ in range(8):
             try:

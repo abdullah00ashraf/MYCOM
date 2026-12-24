@@ -174,7 +174,8 @@ def export_and_benchmark(
         quantized_path.write_bytes(onnx_path.read_bytes())
 
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
+    opts.intra_op_num_threads = 2
+    opts.inter_op_num_threads = 1
     session = ort.InferenceSession(str(target_model), sess_options=opts, providers=["CPUExecutionProvider"])
 
     ort_out = session.run(None, {"features": dummy.numpy()})[0]
@@ -187,7 +188,7 @@ def export_and_benchmark(
         session.run(None, {"features": sample_np})
         latencies_ms.append((time.perf_counter_ns() - t0) / 1_000_000.0)
 
-    report = {
+    report: dict[str, Any] = {
         "export_method": export_method,
         "quantized_int8": str(quantized_used),
         "max_abs_diff_vs_pytorch": round(max_abs_diff, 6),
@@ -195,10 +196,120 @@ def export_and_benchmark(
         "p95_inference_ms": round(float(np.percentile(latencies_ms, 95)), 4),
         "onnx_path": str(target_model),
     }
-    (onnx_path.parent / "onnx_export_report.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
     return report
+
+
+def calibrate_and_gate_on_dev(
+    onnx_path: Path,
+    dataset_path: Path,
+    thresholds_yaml: Path = Path("config/turn_arbitrator_thresholds.yaml"),
+) -> dict[str, Any]:
+    """Evaluates Rule-Only vs. Rule+ONNX blend strictly on held-out dev frames."""
+    from services.agent_core.arbitrator.decision_fusion import DecisionFusion
+    from services.agent_core.config import ArbitratorSettings
+    from training.train_backchannel_classifier import compute_binary_roc_auc
+
+    if not dataset_path.exists():
+        return {"calibrated": False, "reason": "dataset_missing"}
+
+    data = np.load(dataset_path, allow_pickle=True)
+    X_all = data["X"].astype(np.float32)
+    y_all = data["y"].astype(np.int64)
+    if "splits" in data:
+        mask = np.asarray(data["splits"], dtype=str) == "dev"
+        X_dev, y_dev = X_all[mask], y_all[mask]
+    else:
+        X_dev, y_dev = X_all, y_all
+
+    # Subset to INT track frames (BACKCHANNEL=0 vs HARD_BARGE_IN=2)
+    int_mask = np.isin(y_dev, [0, 2])
+    X_int = X_dev[int_mask]
+    y_int_bin = (y_dev[int_mask] == 2).astype(np.int64)
+    if X_int.shape[0] < 4:
+        return {"calibrated": False, "reason": "insufficient_dev_int_frames"}
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+    input_name = sess.get_inputs()[0].name
+    logits = sess.run(None, {input_name: X_int})[0]
+    exp_l = np.exp(logits - np.max(logits, axis=1, keepdims=True))
+    probs = exp_l / np.sum(exp_l, axis=1, keepdims=True)
+    onnx_barge_probs = probs[:, 2]
+
+    rule_fusion = DecisionFusion(ArbitratorSettings(onnx_classifier_enabled=False))
+    base_scores = np.array(
+        [
+            rule_fusion.compute_interrupt_score(
+                vad_prob=float(r[0]),
+                speech_duration_ms=float(r[1]) * 1000.0,
+                rel_energy=float(r[2]) * 4.0,
+                lip_velocity=float(r[7]),
+                head_nod_prob=float(r[9]),
+            )
+            for r in X_int
+        ],
+        dtype=np.float64,
+    )
+
+    theta_hard = rule_fusion.settings.interrupt_score.theta_hard_barge_in
+    rule_auc = compute_binary_roc_auc(y_int_bin, base_scores)
+    bc_idx = y_int_bin == 0
+    rule_firr = float(np.mean(base_scores[bc_idx] < theta_hard)) if np.any(bc_idx) else 1.0
+    rule_barge_recall = float(np.mean(base_scores[~bc_idx] >= theta_hard)) if np.any(~bc_idx) else 1.0
+
+    best_blend = 0.0
+    best_auc = rule_auc
+    best_firr = rule_firr
+    best_barge_recall = rule_barge_recall
+    candidates: list[dict[str, Any]] = []
+
+    for alpha in (0.15, 0.25, 0.35):
+        blended = (1.0 - alpha) * base_scores + alpha * onnx_barge_probs
+        auc = compute_binary_roc_auc(y_int_bin, blended)
+        firr = float(np.mean(blended[bc_idx] < theta_hard)) if np.any(bc_idx) else 1.0
+        rec = float(np.mean(blended[~bc_idx] >= theta_hard)) if np.any(~bc_idx) else 1.0
+        candidates.append(
+            {
+                "blend_weight": alpha,
+                "dev_int_auc": round(auc, 4),
+                "dev_firr": round(firr, 4),
+                "dev_barge_recall": round(rec, 4),
+            }
+        )
+        if auc > best_auc + 0.002 and firr >= rule_firr - 0.005:
+            best_auc = auc
+            best_firr = firr
+            best_barge_recall = rec
+            best_blend = alpha
+
+    activate_onnx = best_blend > 0.0 and best_auc >= 0.70
+
+    if thresholds_yaml.exists():
+        import yaml
+
+        cfg_raw = yaml.safe_load(thresholds_yaml.read_text(encoding="utf-8")) or {}
+        onnx_sec = cfg_raw.setdefault("onnx_classifier", {})
+        onnx_sec["enabled"] = bool(activate_onnx)
+        onnx_sec["model_path"] = "training/artifacts/backchannel_arbitrator_int8.onnx"
+        onnx_sec["blend_weight"] = float(best_blend if activate_onnx else onnx_sec.get("blend_weight", 0.35))
+        thresholds_yaml.write_text(yaml.safe_dump(cfg_raw, sort_keys=False), encoding="utf-8")
+
+    return {
+        "calibrated": True,
+        "dev_int_samples": int(X_int.shape[0]),
+        "rule_only": {
+            "dev_int_auc": round(rule_auc, 4),
+            "dev_firr": round(rule_firr, 4),
+            "dev_barge_recall": round(rule_barge_recall, 4),
+        },
+        "candidates": candidates,
+        "onnx_activated": activate_onnx,
+        "selected_blend_weight": best_blend,
+        "selected_dev_int_auc": round(best_auc, 4),
+        "selected_dev_firr": round(best_firr, 4),
+        "selected_dev_barge_recall": round(best_barge_recall, 4),
+    }
 
 
 def main() -> None:
@@ -206,8 +317,27 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=Path("training/artifacts/backchannel_arbitrator.pt"))
     parser.add_argument("--onnx", type=Path, default=Path("training/artifacts/backchannel_arbitrator_fp32.onnx"))
     parser.add_argument("--quantized", type=Path, default=Path("training/artifacts/backchannel_arbitrator_int8.onnx"))
+    parser.add_argument("--dataset", type=Path, default=Path("training/artifacts/multimodal_features_real.npz"))
+    parser.add_argument("--retrain-real", action="store_true", help="Extract real HF audio features, retrain, export INT8 ONNX, and calibrate on dev")
+    parser.add_argument("--epochs", type=int, default=24)
     args = parser.parse_args()
+
+    train_metrics: dict[str, Any] | None = None
+    if args.retrain_real:
+        from training.preprocess_multimodal import build_real_multimodal_dataset
+        from training.train_backchannel_classifier import train
+
+        build_real_multimodal_dataset(output=args.dataset)
+        train_metrics = train(dataset_path=args.dataset, checkpoint_out=args.checkpoint, epochs=args.epochs, use_real=True)
+
     report = export_and_benchmark(args.checkpoint, args.onnx, args.quantized)
+    if args.retrain_real:
+        report["train_metrics"] = train_metrics
+        report["dev_calibration"] = calibrate_and_gate_on_dev(args.quantized, args.dataset)
+
+    (args.onnx.parent / "onnx_export_report.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
     print(f"ONNX export verified: {json.dumps(report)}")
 
 
