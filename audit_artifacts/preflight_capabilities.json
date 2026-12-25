@@ -1,10 +1,10 @@
 {
-  "timestamp_utc": "2026-12-24T18:32:11Z",
+  "timestamp_utc": "2026-12-25T16:24:59Z",
   "workspace_root": "C:\\Producttolaunch\\MYCOM",
   "cpu_count": 12,
   "total_ram_gb": 15.7,
-  "available_ram_gb": 6.66,
-  "free_disk_gb": 29.4,
+  "available_ram_gb": 4.03,
+  "free_disk_gb": 34.02,
   "nvidia_gpu": null,
   "docker_cli_present": true,
   "docker_daemon_running": false,
