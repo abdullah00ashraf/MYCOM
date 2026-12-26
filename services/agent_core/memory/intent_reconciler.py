@@ -204,9 +204,12 @@ class IntentReconciler:
             return []
 
         if self.use_remote_llm and self.reconciler_url:
-            remote_res = await self._try_remote_reconcile(dag, previous_partial, cleaned_new, ts, t0)
-            if remote_res is not None:
-                return remote_res
+            # Skip sub-200ms remote reconciler attempts against local CPU Ollama endpoints (doomed to time out & churn sockets)
+            is_local_ollama = "127.0.0.1:11434" in self.reconciler_url or "localhost:11434" in self.reconciler_url
+            if not (is_local_ollama and self.timeout_sec < 0.2):
+                remote_res = await self._try_remote_reconcile(dag, previous_partial, cleaned_new, ts, t0)
+                if remote_res is not None:
+                    return remote_res
 
         return self._reconcile_deterministic(dag, previous_partial, cleaned_new, ts, t0)
 

@@ -96,9 +96,29 @@ export default function FullDuplexAgentPage() {
   flushRef.current = flushPlayback;
 
   const handleStartLiveCall = async () => {
-    await connect();
+    try {
+      await connect();
+    } catch {
+      return;
+    }
     await startCall(false);
     sendCommand({ type: 'control.call_lifecycle', action: 'start_call' });
+  };
+
+  const handleSendTextUtterance = async (text: string, isPostPause: boolean) => {
+    const sent = sendCommand({
+      type: 'control.user_utterance',
+      text,
+      is_post_pause: isPostPause,
+    });
+    if (!sent) {
+      try {
+        await connect();
+        sendCommand({ type: 'control.user_utterance', text, is_post_pause: isPostPause });
+      } catch {
+        // connectionError banner surfaces WS failure cleanly
+      }
+    }
   };
 
   const handleEndLiveCall = async () => {
@@ -223,10 +243,10 @@ export default function FullDuplexAgentPage() {
         </div>
       </header>
 
-      {telemetry.connectionError && (
+      {(telemetry.connectionError || callState.mediaError) && (
         <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2 font-mono text-xs text-rose-200">
           <ShieldAlert className="h-4 w-4 shrink-0" />
-          <span>{telemetry.connectionError}</span>
+          <span>{telemetry.connectionError || callState.mediaError}</span>
         </div>
       )}
 
@@ -274,9 +294,7 @@ export default function FullDuplexAgentPage() {
         onToggleCam={toggleCam}
         onManualBargeIn={handleManualBargeIn}
         onUpdateBotConfig={handleBotConfigUpdate}
-        onSendTextUtterance={(text, isPostPause) =>
-          sendCommand({ type: 'control.user_utterance', text, is_post_pause: isPostPause })
-        }
+        onSendTextUtterance={(text, isPostPause) => void handleSendTextUtterance(text, isPostPause)}
         onRunReplayScenario={runReplayScenario}
       />
 

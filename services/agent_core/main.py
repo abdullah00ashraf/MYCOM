@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import deque
+from collections.abc import AsyncIterator, Callable
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 import uuid
@@ -31,6 +34,7 @@ from services.agent_core.bot import (
     BotStateMachine,
     PersonaRegistry,
     ProactiveTimers,
+    StreamingSpeechSanitizer,
     load_persona_registry,
     sanitize_for_speech,
     sensitivity_to_barge_threshold,
@@ -138,16 +142,102 @@ def _tokens_to_streamed_words(
     return words
 
 
-def _text_to_streamed_words(text: str) -> list[StreamedWord]:
+def _text_to_streamed_words(text: str, *, status: str = "spoken") -> list[StreamedWord]:
     words: list[StreamedWord] = []
     cursor = 0.0
     for raw in text.split():
         w = raw.strip()
         if not w:
             continue
-        words.append(StreamedWord(word=w, start_ms=cursor, end_ms=cursor + 120.0, status="spoken"))
+        words.append(StreamedWord(word=w, start_ms=cursor, end_ms=cursor + 120.0, status=status))  # type: ignore[arg-type]
         cursor += 120.0
     return words
+
+
+_DANGLING_CLAUSE_WORDS = frozenset({"the", "a", "an", "to", "for", "of", "on", "in", "at", "with", "and", "or"})
+_ASR_BLANK_TAGS = frozenset({"", ".", "..", "...", "-", "[blank_audio]", "[inaudible]", "[silence]", "(silence)"})
+
+
+def _clean_asr_text(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.lower() in _ASR_BLANK_TAGS:
+        return ""
+    if cleaned and all(ch in ".,!?;:-–—()[] " for ch in cleaned):
+        return ""
+    return cleaned
+
+
+async def _iter_streaming_clauses(
+    token_iter: AsyncIterator[str],
+    *,
+    first_clause_max_words: int,
+    clause_max_words: int,
+    cancel_event: asyncio.Event | None = None,
+    on_first_token: Callable[[], None] | None = None,
+) -> AsyncIterator[str]:
+    sanitizer = StreamingSpeechSanitizer()
+    buf = ""
+    clause_idx = 0
+    seen_first = False
+
+    def _pop_ready(force_all: bool = False) -> list[str]:
+        nonlocal buf, clause_idx
+        emitted: list[str] = []
+        while buf.strip():
+            ends_ws = buf[-1].isspace()
+            matches = list(re.finditer(r"\S+", buf))
+            if not matches:
+                buf = ""
+                break
+            if force_all:
+                emitted.append(buf.strip())
+                buf = ""
+                clause_idx += 1
+                break
+            usable = matches if (ends_ws or matches[-1].group(0).endswith((".", "?", "!"))) else matches[:-1]
+            if not usable:
+                break
+            budget = max(2, first_clause_max_words if clause_idx == 0 else clause_max_words)
+            cut_pos: int | None = None
+            for wi, m in enumerate(usable, start=1):
+                token_str = m.group(0)
+                if wi >= 2 and token_str.endswith((",", "—", "--", ":", ";", ".", "?", "!")):
+                    cut_pos = m.end()
+                    break
+                if wi >= budget:
+                    core = token_str.rstrip(".,!?;:—-\"'").lower()
+                    if core not in _DANGLING_CLAUSE_WORDS or wi >= budget + 2:
+                        cut_pos = m.end()
+                        break
+            if cut_pos is None:
+                break
+            piece = buf[:cut_pos].strip()
+            buf = buf[cut_pos:].lstrip()
+            if piece:
+                emitted.append(piece)
+                clause_idx += 1
+        return emitted
+
+    async for tok in token_iter:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if not seen_first and tok:
+            seen_first = True
+            if on_first_token is not None:
+                on_first_token()
+        cleaned = sanitizer.push(tok)
+        if cleaned:
+            buf += cleaned
+            for piece in _pop_ready(force_all=False):
+                yield piece
+
+    if cancel_event is not None and cancel_event.is_set():
+        return
+    tail = sanitizer.flush()
+    if tail:
+        buf += tail
+    for piece in _pop_ready(force_all=True):
+        yield piece
 
 
 class CallingAgentSession:
@@ -162,6 +252,8 @@ class CallingAgentSession:
         checkpoint_store: RedisCheckpointStore | None = None,
         protocol_version: str = "v1",
         opener_cache: OpenerAudioCache | None = None,
+        shared_tts: KokoroEngine | None = None,
+        shared_asr_model: Any | None = None,
     ) -> None:
         self.session_id = session_id
         self.config = config or load_agent_config()
@@ -223,7 +315,9 @@ class CallingAgentSession:
         # Layer 3A Perception
         self.asr = WhisperStreamingASR(
             sample_rate_hz=self.config.runtime.sample_rate_hz,
-            load_model=self.config.runtime.enable_live_asr_load,
+            load_model=(self.config.runtime.enable_live_asr_load and shared_asr_model is None),
+            shared_model=shared_asr_model,
+            cpu_threads=min(4, max(1, int(os.getenv("INFERENCE_NUM_THREADS", "2") or "2"))),
         )
         self.omni_encoder = OmniFrameEncoder(sample_rate_hz=self.config.runtime.sample_rate_hz)
 
@@ -269,17 +363,29 @@ class CallingAgentSession:
         )
         self.tools = ToolExecutor()
 
-        # Layer 5 Synthesis
+        # Layer 5 Synthesis (reuse pre-compiled OpenVINO weights cleanly when available)
         self.tts = KokoroEngine(
             voice=self.bot_fsm.persona.voice_id,
             sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
             clause_chunk_min_chars=12,
             first_clause_max_words=self.config.runtime.tts_first_clause_max_words,
             clause_max_words=self.config.runtime.tts_clause_max_words,
-            load_pipeline=self.config.runtime.enable_live_tts_load,
+            load_pipeline=False if shared_tts is not None else self.config.runtime.enable_live_tts_load,
             accelerator=self.config.runtime.tts_accelerator,
             ov_device=self.config.runtime.tts_ov_device,
         )
+        if shared_tts is not None:
+            if not self.tts.share_compiled_from(shared_tts) and self.config.runtime.enable_live_tts_load:
+                self.tts = KokoroEngine(
+                    voice=self.bot_fsm.persona.voice_id,
+                    sample_rate_hz=self.config.runtime.outbound_sample_rate_hz,
+                    clause_chunk_min_chars=12,
+                    first_clause_max_words=self.config.runtime.tts_first_clause_max_words,
+                    clause_max_words=self.config.runtime.tts_clause_max_words,
+                    load_pipeline=True,
+                    accelerator=self.config.runtime.tts_accelerator,
+                    ov_device=self.config.runtime.tts_ov_device,
+                )
         self.alignment = AlignmentTracker(
             store=self.store,
             event_bus=self.bus,
@@ -301,6 +407,16 @@ class CallingAgentSession:
         self.last_dynamic_clause1_ttfa_ms: float | None = None
         self._partial_transcript_buf: str = ""
         self._pre_pause_partial: str = ""
+        self._asr_finalized_for_pause: bool = False
+        self._asr_preroll: deque[bytes] = deque(maxlen=12)
+        self._asr_speech_active: bool = False
+        self._asr_stream_turn_id: str | None = None
+        self._last_emitted_user_partial: str = ""
+        self._asr_decode_task: asyncio.Task[None] | None = None
+        self._pending_final_asr: bool = False
+        self._utterance_gen: int = 0
+        self._latest_vad_result: Any | None = None
+        self._latest_prosody_result: Any | None = None
         self._latest_visual: VisualCueFeatures | None = None
         self._last_decision: TurnArbitrationDecision | None = None
         self._last_latency = LatencyTelemetry(timestamp_ms=int(time.time() * 1000))
@@ -332,6 +448,13 @@ class CallingAgentSession:
         await self.timers.cancel_all()
         if self._owns_opener_cache:
             await self.opener_cache.cancel_warmup()
+        if self._asr_decode_task is not None and not self._asr_decode_task.done():
+            self._asr_decode_task.cancel()
+            try:
+                await self._asr_decode_task
+            except asyncio.CancelledError:
+                pass
+            self._asr_decode_task = None
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
@@ -564,24 +687,62 @@ class CallingAgentSession:
         task.add_done_callback(_on_done)
         return task
 
+    def _reset_asr_turn_state(self) -> None:
+        self._partial_transcript_buf = ""
+        self._pre_pause_partial = ""
+        self._asr_finalized_for_pause = False
+        self._asr_speech_active = False
+        self._asr_stream_turn_id = None
+        self._last_emitted_user_partial = ""
+        self._pending_final_asr = False
+        self._asr_preroll.clear()
+        self.asr.reset()
+
     def submit_user_utterance(
         self,
         utterance: str,
         timestamp_ms: int | None = None,
         is_post_pause_continuation: bool = False,
         stream_delay_ms: float = 20.0,
+        pre_turn_id: str | None = None,
     ) -> asyncio.Task[DualHorizonState]:
         """Schedules user utterance handling on a supervised background task so WS never blocks."""
-        task = asyncio.create_task(
-            self.process_user_utterance(
+        self._utterance_gen += 1
+        my_gen = self._utterance_gen
+        # Preempt any in-flight LLM stream / TTS playback immediately before waiting on _turn_lock
+        self._active_cancel_event.set()
+        if pre_turn_id:
+            reserved_turn_id = pre_turn_id
+        else:
+            self._turn_seq += 1
+            reserved_turn_id = f"user_{self._turn_seq:04d}"
+
+        async def _run() -> DualHorizonState:
+            if self.protocol_version == "v2":
+                user_words = _text_to_streamed_words(utterance, status="spoken")
+                if user_words:
+                    await self.bus.publish_immediate(
+                        Plane.DATA,
+                        "v2.transcript.word_stream",
+                        TranscriptWordStreamEvent(
+                            turn_id=reserved_turn_id,
+                            speaker="user",
+                            words=user_words,
+                            is_final=True,
+                        ),
+                    )
+            return await self.process_user_utterance(
                 utterance=utterance,
                 timestamp_ms=timestamp_ms,
                 is_post_pause_continuation=is_post_pause_continuation,
                 stream_delay_ms=stream_delay_ms,
                 background_tts=True,
-            ),
-            name=f"user-turn-{self._turn_seq + 1}",
-        )
+                user_turn_id_override=reserved_turn_id,
+                pre_emitted_user_transcript=True,
+                expected_gen=my_gen,
+            )
+
+        task = asyncio.create_task(_run(), name=f"user-turn-{self._turn_seq}")
         self._background_tasks.add(task)
 
         def _on_done(done_task: asyncio.Task[DualHorizonState]) -> None:
@@ -637,6 +798,12 @@ class CallingAgentSession:
             played_ms = receipt.played_audio_ms
             apply_jitter = True
 
+        self._asr_finalized_for_pause = False
+        self._asr_speech_active = False
+        self._asr_stream_turn_id = None
+        self._last_emitted_user_partial = ""
+        self._pending_final_asr = False
+        self._asr_preroll.clear()
         self._partial_transcript_buf = ""
         self.asr.reset()
         dh_state = await self.rollback.rollback_on_interrupt(
@@ -713,6 +880,97 @@ class CallingAgentSession:
         await self._maybe_emit_metrics_tick(force=True)
         return receipt, dh_state
 
+    def _spawn_asr_decode(
+        self,
+        *,
+        is_final: bool,
+        timestamp_ms: int,
+        media_ingest_ms: float,
+        arb_ms: float,
+    ) -> asyncio.Task[None]:
+        async def _worker() -> None:
+            asr_t0 = time.perf_counter_ns()
+            upd = await self.asr.transcribe_chunk(b"", is_final=is_final)
+            asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
+            cleaned = _clean_asr_text(upd.full_text)
+            if cleaned:
+                self._partial_transcript_buf = cleaned
+                if (
+                    self.protocol_version == "v2"
+                    and self._asr_stream_turn_id
+                    and (cleaned != self._last_emitted_user_partial or is_final)
+                ):
+                    self._last_emitted_user_partial = cleaned
+                    words = _text_to_streamed_words(
+                        cleaned,
+                        status="spoken" if is_final else "speculative",
+                    )
+                    if words:
+                        await self.bus.publish_immediate(
+                            Plane.DATA,
+                            "v2.transcript.word_stream",
+                            TranscriptWordStreamEvent(
+                                turn_id=self._asr_stream_turn_id,
+                                speaker="user",
+                                words=words,
+                                is_final=is_final,
+                            ),
+                        )
+            elif is_final:
+                self._reset_asr_turn_state()
+                return
+
+            vad_now = self._latest_vad_result
+            pros_now = self._latest_prosody_result
+            if vad_now is not None and pros_now is not None and self._partial_transcript_buf:
+                eval_t0 = time.perf_counter_ns()
+                dec = self.fusion.evaluate(
+                    agent_state=self.agent_state,
+                    vad=vad_now,
+                    prosody=pros_now,
+                    visual=self._latest_visual,
+                    transcript=self._partial_transcript_buf,
+                    timestamp_ms=timestamp_ms,
+                )
+                eval_ms = (time.perf_counter_ns() - eval_t0) / 1_000_000.0
+                if dec is not None:
+                    self._last_decision = dec
+                    self._latest_eou_score = dec.signals.eou_semantic_prob
+                    self._latest_interrupt_score = dec.signals.interrupt_score
+                    await self.bus.publish(Plane.CONTROL, "telemetry.arbitration", dec)
+                    await self._dispatch_decision(dec, media_ingest_ms, arb_ms + eval_ms, asr_ms)
+
+            if self._pending_final_asr and self._partial_transcript_buf == "" and self.asr.has_audio:
+                self._pending_final_asr = False
+                self._asr_finalized_for_pause = True
+                self._asr_decode_task = self._spawn_asr_decode(
+                    is_final=True,
+                    timestamp_ms=int(time.time() * 1000),
+                    media_ingest_ms=media_ingest_ms,
+                    arb_ms=arb_ms,
+                )
+            elif self._pending_final_asr and self._asr_speech_active and self.asr.has_audio:
+                self._pending_final_asr = False
+                self._asr_finalized_for_pause = True
+                self._asr_decode_task = self._spawn_asr_decode(
+                    is_final=True,
+                    timestamp_ms=int(time.time() * 1000),
+                    media_ingest_ms=media_ingest_ms,
+                    arb_ms=arb_ms,
+                )
+
+        task = asyncio.create_task(_worker(), name=f"asr-decode-{'final' if is_final else 'partial'}")
+
+        def _on_done(done_task: asyncio.Task[None]) -> None:
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    logger.warning("asr_decode_worker_error", error=str(exc))
+
+        task.add_done_callback(_on_done)
+        self._asr_decode_task = task
+        return task
+
     async def ingest_audio_frame(
         self,
         pcm_s16le: bytes,
@@ -724,46 +982,120 @@ class CallingAgentSession:
         ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
         vad_res = self.vad.process_pcm(pcm_s16le)
         self._latest_vad_prob = vad_res.vad_prob
+        self._latest_vad_result = vad_res
         if vad_res.is_speech:
             self.timers.cancel_silence_watchdog()
+            self._asr_finalized_for_pause = False
         prosody_res = self.prosody.analyze_pcm(pcm_s16le)
+        self._latest_prosody_result = prosody_res
         media_ingest_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
 
         self.omni_encoder.append_audio(pcm_s16le)
         asr_t0 = time.perf_counter_ns()
-        if transcript_hint is not None:
-            asr_update = self.asr.feed_external_hypothesis(transcript_hint)
-            self._partial_transcript_buf = asr_update.full_text
+        if transcript_hint is not None or not self.asr.model_loaded:
+            if transcript_hint is not None:
+                asr_update = self.asr.feed_external_hypothesis(transcript_hint)
+                self._partial_transcript_buf = asr_update.full_text
+            else:
+                asr_update = await self.asr.transcribe_chunk(pcm_s16le, is_final=False)
+                if asr_update.full_text:
+                    self._partial_transcript_buf = asr_update.full_text
+            asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
+
+            arb_t0 = time.perf_counter_ns()
+            decision = self.fusion.evaluate(
+                agent_state=self.agent_state,
+                vad=vad_res,
+                prosody=prosody_res,
+                visual=self._latest_visual,
+                transcript=self._partial_transcript_buf,
+                timestamp_ms=ts,
+            )
+            arb_ms = (time.perf_counter_ns() - arb_t0) / 1_000_000.0
+
+            if decision is not None:
+                self._last_decision = decision
+                self._latest_eou_score = decision.signals.eou_semantic_prob
+                self._latest_interrupt_score = decision.signals.interrupt_score
+                await self.bus.publish(Plane.CONTROL, "telemetry.arbitration", decision)
+                await self._dispatch_decision(decision, media_ingest_ms, arb_ms, asr_ms)
+
+            await self._maybe_emit_metrics_tick()
+            return decision
+
+        # Live ASR path: gate Whisper strictly on VAD-active speech + 240ms pre-roll and decode off the WS loop
+        if vad_res.is_speech:
+            if not self._asr_speech_active:
+                self._asr_speech_active = True
+                self._asr_finalized_for_pause = False
+                if self.protocol_version == "v2" and self._asr_stream_turn_id is None:
+                    self._turn_seq += 1
+                    self._asr_stream_turn_id = f"user_{self._turn_seq:04d}"
+                    self._last_emitted_user_partial = ""
+                for pre_chunk in self._asr_preroll:
+                    self.asr.append_pcm_only(pre_chunk)
+                self._asr_preroll.clear()
+            self.asr.append_pcm_only(pcm_s16le)
+        elif self._asr_speech_active:
+            if vad_res.silence_duration_ms <= (self.config.arbitrator.eot_score.min_pause_eval_ms + 320.0):
+                self.asr.append_pcm_only(pcm_s16le)
         else:
+            self._asr_preroll.append(pcm_s16le)
+
+        asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
+        decision: TurnArbitrationDecision | None = None
+        if vad_res.is_speech or self._partial_transcript_buf or (
+            self._latest_visual is not None and self._latest_visual.head_nod_detected
+        ):
+            arb_t0 = time.perf_counter_ns()
+            decision = self.fusion.evaluate(
+                agent_state=self.agent_state,
+                vad=vad_res,
+                prosody=prosody_res,
+                visual=self._latest_visual,
+                transcript=self._partial_transcript_buf,
+                timestamp_ms=ts,
+            )
+            arb_ms = (time.perf_counter_ns() - arb_t0) / 1_000_000.0
+            if decision is not None:
+                self._last_decision = decision
+                self._latest_eou_score = decision.signals.eou_semantic_prob
+                self._latest_interrupt_score = decision.signals.interrupt_score
+                await self.bus.publish(Plane.CONTROL, "telemetry.arbitration", decision)
+                await self._dispatch_decision(decision, media_ingest_ms, arb_ms, asr_ms)
+        else:
+            arb_ms = 0.0
+
+        if self._asr_speech_active and (decision is None or decision.action_directive != ActionDirective.PROMOTE_SPECULATIVE_STREAM):
             should_finalize_asr = (
-                self.asr.model_loaded
-                and self.asr.has_audio
+                not self._asr_finalized_for_pause
                 and self.agent_state != AgentSpeechState.SPEAKING
                 and not vad_res.is_speech
                 and vad_res.silence_duration_ms >= self.config.arbitrator.eot_score.min_pause_eval_ms
+                and self.asr.has_audio
             )
-            asr_update = await self.asr.transcribe_chunk(pcm_s16le, is_final=should_finalize_asr)
-            if asr_update.full_text:
-                self._partial_transcript_buf = asr_update.full_text
-        asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
-
-        arb_t0 = time.perf_counter_ns()
-        decision = self.fusion.evaluate(
-            agent_state=self.agent_state,
-            vad=vad_res,
-            prosody=prosody_res,
-            visual=self._latest_visual,
-            transcript=self._partial_transcript_buf,
-            timestamp_ms=ts,
-        )
-        arb_ms = (time.perf_counter_ns() - arb_t0) / 1_000_000.0
-
-        if decision is not None:
-            self._last_decision = decision
-            self._latest_eou_score = decision.signals.eou_semantic_prob
-            self._latest_interrupt_score = decision.signals.interrupt_score
-            await self.bus.publish(Plane.CONTROL, "telemetry.arbitration", decision)
-            await self._dispatch_decision(decision, media_ingest_ms, arb_ms, asr_ms)
+            if should_finalize_asr:
+                self._asr_finalized_for_pause = True
+                if self._asr_decode_task is not None and not self._asr_decode_task.done():
+                    self._pending_final_asr = True
+                else:
+                    self._spawn_asr_decode(
+                        is_final=True,
+                        timestamp_ms=ts,
+                        media_ingest_ms=media_ingest_ms,
+                        arb_ms=arb_ms,
+                    )
+            elif (
+                vad_res.is_speech
+                and self.asr.ready_for_partial_decode()
+                and (self._asr_decode_task is None or self._asr_decode_task.done())
+            ):
+                self._spawn_asr_decode(
+                    is_final=False,
+                    timestamp_ms=ts,
+                    media_ingest_ms=media_ingest_ms,
+                    arb_ms=arb_ms,
+                )
 
         await self._maybe_emit_metrics_tick()
         return decision
@@ -795,33 +1127,49 @@ class CallingAgentSession:
         is_post_pause_continuation: bool = False,
         stream_delay_ms: float = 0.0,
         background_tts: bool = False,
+        user_turn_id_override: str | None = None,
+        pre_emitted_user_transcript: bool = False,
+        expected_gen: int | None = None,
     ) -> DualHorizonState:
         """Executes end-to-end Intent DAG reconciliation, reasoning, and aligned TTS synthesis."""
         async with self._turn_lock:
+            if expected_gen is not None and self._utterance_gen != expected_gen:
+                return self.store.snapshot()
+
             # Atomic D-02 guard: if an assistant turn is still active, roll it back cleanly first
             if self.agent_state == AgentSpeechState.SPEAKING or (
                 self._active_generation_task is not None and not self._active_generation_task.done()
             ):
                 await self.handle_hard_barge_in()
+            else:
+                await self.cancel_active_response()
+
+            turn_cancel = asyncio.Event()
+            self._active_cancel_event = turn_cancel
 
             ts = timestamp_ms if timestamp_ms is not None else int(time.time() * 1000)
             turn_t0 = time.perf_counter_ns()
             self.timers.cancel_silence_watchdog()
 
-            self._turn_seq += 1
-            user_turn_id = f"user_{self._turn_seq:04d}"
-            user_words = _text_to_streamed_words(utterance)
-            if user_words:
-                await self.bus.publish_immediate(
-                    Plane.DATA,
-                    "v2.transcript.word_stream",
-                    TranscriptWordStreamEvent(
-                        turn_id=user_turn_id,
-                        speaker="user",
-                        words=user_words,
-                        is_final=True,
-                    ),
-                )
+            if user_turn_id_override:
+                user_turn_id = user_turn_id_override
+            else:
+                self._turn_seq += 1
+                user_turn_id = f"user_{self._turn_seq:04d}"
+
+            if not pre_emitted_user_transcript:
+                user_words = _text_to_streamed_words(utterance)
+                if user_words:
+                    await self.bus.publish_immediate(
+                        Plane.DATA,
+                        "v2.transcript.word_stream",
+                        TranscriptWordStreamEvent(
+                            turn_id=user_turn_id,
+                            speaker="user",
+                            words=user_words,
+                            is_final=True,
+                        ),
+                    )
 
             # Check 6-second prosodic recovery cache first ("sorry, go ahead" / "sorry, keep going")
             recovered_text = self.recovery.attempt_recovery(self.store, utterance)
@@ -860,9 +1208,7 @@ class CallingAgentSession:
                 new_utterance=utterance,
                 timestamp_ms=ts,
             )
-            self._pre_pause_partial = ""
-            self._partial_transcript_buf = ""
-            self.asr.reset()
+            self._reset_asr_turn_state()
 
             dag_ms = sum(r.latency_ms for r in reconcile_results)
             for res in reconcile_results:
@@ -938,7 +1284,7 @@ class CallingAgentSession:
             self.store.add_user_turn(user_turn_id, utterance, timestamp_ms=ts)
 
             async def _on_ttft_delay() -> None:
-                if self.protocol_version == "v2" and self.agent_state == AgentSpeechState.LISTENING:
+                if self.protocol_version == "v2" and self.agent_state != AgentSpeechState.SPEAKING:
                     await self.bot_fsm.transition(
                         "THINKING",
                         f"ttft_cue:{sanitize_for_speech(self.bot_fsm.persona.thinking_cue_text)}",
@@ -947,48 +1293,109 @@ class CallingAgentSession:
 
             self.timers.start_ttft_watchdog(user_turn_id, _on_ttft_delay)
             behavior_context = self.bot_fsm.build_behavior_context(self.dag, reconcile_results)
-            try:
-                cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
-                    store=self.store,
-                    dag=self.dag,
-                    utterance=utterance,
-                    tool_outputs=self.tools.all_results(),
-                    extra_context=behavior_context,
-                    omni_packet=omni_packet,
-                )
-            finally:
-                self.timers.cancel_ttft_watchdog()
-
-            raw_reply = "".join(tokens).strip()
-            if confirmation_prompts and self.protocol_version == "v2":
-                combined = f"{raw_reply} {confirmation_prompts[0]}".strip() if raw_reply else confirmation_prompts[0]
-            else:
-                combined = raw_reply
-            reply_text = sanitize_for_speech(combined) or combined
 
             opener_clip: CachedAudioClip | None = None
-            if confirmation_prompts and self.protocol_version == "v2":
+            if awaiting_confirmation and self.protocol_version == "v2":
+                self.timers.cancel_ttft_watchdog()
                 opener_clip = self.opener_cache.get("confirm_prefix", self.bot_fsm.persona.voice_id)
-            elif (
-                self.bot_fsm._barge_in_recovery_active
-                and self.protocol_version == "v2"
-                and not reply_text.lower().startswith("got it")
-            ):
-                opener_clip = self.opener_cache.get("pivot_got_it", self.bot_fsm.persona.voice_id)
+                confirm_text = sanitize_for_speech(confirmation_prompts[0])
+                coro = self._synthesize_and_stream(
+                    reply_text=confirm_text,
+                    turn_t0_ns=turn_t0,
+                    dag_ms=dag_ms,
+                    ttft_ms=0.2,
+                    cache_hit=False,
+                    is_recovery=False,
+                    stream_delay_ms=stream_delay_ms,
+                    awaiting_confirmation=True,
+                    opener_clip=opener_clip,
+                    cancel_event=turn_cancel,
+                )
+            else:
+                if (
+                    self.bot_fsm._barge_in_recovery_active
+                    and self.protocol_version == "v2"
+                ):
+                    opener_clip = self.opener_cache.get("pivot_got_it", self.bot_fsm.persona.voice_id)
 
-            coro = self._synthesize_and_stream(
-                reply_text=reply_text,
-                turn_t0_ns=turn_t0,
-                dag_ms=dag_ms,
-                ttft_ms=ttft_ms,
-                cache_hit=cache_hit,
-                is_recovery=False,
-                stream_delay_ms=stream_delay_ms,
-                awaiting_confirmation=awaiting_confirmation,
-                opener_clip=opener_clip,
-            )
+                if self.llm.use_remote and background_tts and omni_packet is None:
+                    cache_hit, cached_tokens, token_iter, ttft_ms = await self.speculative.prepare_token_iterator(
+                        store=self.store,
+                        dag=self.dag,
+                        utterance=utterance,
+                        tool_outputs=self.tools.all_results(),
+                        cancel_event=turn_cancel,
+                        extra_context=behavior_context,
+                        omni_packet=omni_packet,
+                    )
+                    if cache_hit:
+                        self.timers.cancel_ttft_watchdog()
+                        raw_reply = "".join(cached_tokens or []).strip()
+                        reply_text = sanitize_for_speech(raw_reply) or raw_reply
+                        coro = self._synthesize_and_stream(
+                            reply_text=reply_text,
+                            turn_t0_ns=turn_t0,
+                            dag_ms=dag_ms,
+                            ttft_ms=ttft_ms,
+                            cache_hit=True,
+                            is_recovery=False,
+                            stream_delay_ms=stream_delay_ms,
+                            awaiting_confirmation=False,
+                            opener_clip=opener_clip,
+                            cancel_event=turn_cancel,
+                        )
+                    else:
+                        coro = self._synthesize_and_stream(
+                            reply_text="",
+                            token_stream=token_iter,
+                            turn_t0_ns=turn_t0,
+                            dag_ms=dag_ms,
+                            ttft_ms=0.0,
+                            cache_hit=False,
+                            is_recovery=False,
+                            stream_delay_ms=stream_delay_ms,
+                            awaiting_confirmation=False,
+                            opener_clip=opener_clip,
+                            cancel_event=turn_cancel,
+                        )
+                else:
+                    try:
+                        cache_hit, tokens, ttft_ms = await self.speculative.consume_or_stream(
+                            store=self.store,
+                            dag=self.dag,
+                            utterance=utterance,
+                            tool_outputs=self.tools.all_results(),
+                            cancel_event=turn_cancel,
+                            extra_context=behavior_context,
+                            omni_packet=omni_packet,
+                        )
+                    finally:
+                        self.timers.cancel_ttft_watchdog()
+
+                    raw_reply = "".join(tokens).strip()
+                    if confirmation_prompts and self.protocol_version == "v2":
+                        combined = (
+                            f"{raw_reply} {confirmation_prompts[0]}".strip()
+                            if raw_reply
+                            else confirmation_prompts[0]
+                        )
+                    else:
+                        combined = raw_reply
+                    reply_text = sanitize_for_speech(combined) or combined
+                    coro = self._synthesize_and_stream(
+                        reply_text=reply_text,
+                        turn_t0_ns=turn_t0,
+                        dag_ms=dag_ms,
+                        ttft_ms=ttft_ms,
+                        cache_hit=cache_hit,
+                        is_recovery=False,
+                        stream_delay_ms=stream_delay_ms,
+                        awaiting_confirmation=awaiting_confirmation,
+                        opener_clip=opener_clip,
+                        cancel_event=turn_cancel,
+                    )
             if background_tts:
-                await self.cancel_active_response()
+                self._active_cancel_event = turn_cancel
                 self.agent_state = AgentSpeechState.SPEAKING
                 self._active_generation_task = asyncio.create_task(coro)
                 return self.store.snapshot()
@@ -1085,8 +1492,10 @@ class CallingAgentSession:
 
         if decision.action_directive == ActionDirective.PROMOTE_SPECULATIVE_STREAM:
             utterance = self._partial_transcript_buf.strip()
+            stream_turn_id = self._asr_stream_turn_id
+            is_cont = bool(self._pre_pause_partial)
+            self._reset_asr_turn_state()
             if utterance:
-                is_cont = bool(self._pre_pause_partial)
                 self._last_latency = self._last_latency.model_copy(
                     update={
                         "media_ingest_ms": round(media_ingest_ms, 3),
@@ -1094,10 +1503,12 @@ class CallingAgentSession:
                         "streaming_asr_ms": round(asr_ms, 3),
                     }
                 )
-                await self.process_user_utterance(
+                self.submit_user_utterance(
                     utterance=utterance,
                     timestamp_ms=decision.timestamp_ms,
                     is_post_pause_continuation=is_cont,
+                    stream_delay_ms=20.0,
+                    pre_turn_id=stream_turn_id,
                 )
 
     async def _synthesize_and_stream(
@@ -1113,19 +1524,23 @@ class CallingAgentSession:
         awaiting_confirmation: bool = False,
         auto_advance_pending: bool = True,
         opener_clip: CachedAudioClip | None = None,
+        token_stream: AsyncIterator[str] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> DualHorizonState:
         self._turn_seq += 1
         turn_id = f"turn_{self._turn_seq:04d}"
         self._active_turn_id = turn_id
         self._active_epoch = self.ring_buffer.begin_turn(turn_id)
         self.alignment.reset_turn()
-        self._active_cancel_event = asyncio.Event()
+        local_cancel = cancel_event if cancel_event is not None else asyncio.Event()
+        self._active_cancel_event = local_cancel
         self.agent_state = AgentSpeechState.SPEAKING
         self.store.begin_assistant_turn(turn_id)
         self.last_cached_opener_ttfa_ms = None
         self.last_dynamic_clause1_ttfa_ms = None
 
         first_tts_ms: float | None = None
+        measured_llm_ttft_ms: float = ttft_ms
         frame_ms = self.config.runtime.frame_duration_ms
         pace_start: float | None = None
         pace_step = 0
@@ -1145,48 +1560,73 @@ class CallingAgentSession:
             open_ms = (time.perf_counter_ns() - t_open0) / 1_000_000.0
             self.last_cached_opener_ttfa_ms = round(open_ms, 3)
             await chunk_queue.put(
-                (opener_clip.pcm_s16le, shifted, open_ms, not bool(reply_text.strip()), True)
+                (opener_clip.pcm_s16le, shifted, open_ms, (not bool(reply_text.strip()) and token_stream is None), True)
             )
 
-        async def _produce_dynamic() -> None:
+        async def _synthesize_clause(clause_text: str, is_first_clause: bool) -> bool:
             nonlocal produced_samples, next_word_idx
+            if local_cancel.is_set() or not clause_text.strip():
+                return False
+            clause_offset_ms = (produced_samples * 1000.0) / self.tts.sample_rate_hz
+            pcm_bytes, alignments, _, clause_wall_ms = await self.tts.synthesize_single_clause(
+                clause_text,
+                voice=self.tts.voice,
+                start_word_idx=next_word_idx,
+                start_offset_ms=clause_offset_ms,
+            )
+            if local_cancel.is_set() or not pcm_bytes:
+                return False
+            if is_first_clause:
+                self.tts.last_ttfa_ms = round(clause_wall_ms, 2)
+                self.last_dynamic_clause1_ttfa_ms = round(clause_wall_ms, 2)
+            produced_samples += len(pcm_bytes) // self.ring_buffer.bytes_per_sample
+            next_word_idx += len(alignments)
+            await chunk_queue.put(
+                (pcm_bytes, alignments, clause_wall_ms, False, False)
+            )
+            return True
+
+        async def _produce_dynamic() -> None:
+            nonlocal measured_llm_ttft_ms
             try:
-                cleaned = reply_text.strip()
-                if cleaned and not self._active_cancel_event.is_set():
-                    clauses = split_streaming_clauses(
-                        cleaned,
+                if token_stream is not None:
+                    def _mark_first_tok() -> None:
+                        nonlocal measured_llm_ttft_ms
+                        measured_llm_ttft_ms = round((time.perf_counter_ns() - turn_t0_ns) / 1_000_000.0, 3)
+                        self.timers.cancel_ttft_watchdog()
+
+                    clause_idx = 0
+                    async for clause in _iter_streaming_clauses(
+                        token_stream,
                         first_clause_max_words=self.tts.first_clause_max_words,
                         clause_max_words=self.tts.clause_max_words,
-                    )
-                    for idx, clause in enumerate(clauses):
-                        if self._active_cancel_event.is_set():
+                        cancel_event=local_cancel,
+                        on_first_token=_mark_first_tok,
+                    ):
+                        if local_cancel.is_set():
                             break
-                        clause_offset_ms = (produced_samples * 1000.0) / self.tts.sample_rate_hz
-                        pcm_bytes, alignments, _, clause_wall_ms = await self.tts.synthesize_single_clause(
-                            clause,
-                            voice=self.tts.voice,
-                            start_word_idx=next_word_idx,
-                            start_offset_ms=clause_offset_ms,
+                        if await _synthesize_clause(clause, clause_idx == 0):
+                            clause_idx += 1
+                else:
+                    cleaned = reply_text.strip()
+                    if cleaned and not local_cancel.is_set():
+                        clauses = split_streaming_clauses(
+                            cleaned,
+                            first_clause_max_words=self.tts.first_clause_max_words,
+                            clause_max_words=self.tts.clause_max_words,
                         )
-                        if self._active_cancel_event.is_set():
-                            break
-                        if not pcm_bytes:
-                            continue
-                        if idx == 0:
-                            self.tts.last_ttfa_ms = round(clause_wall_ms, 2)
-                            self.last_dynamic_clause1_ttfa_ms = round(clause_wall_ms, 2)
-                        produced_samples += len(pcm_bytes) // self.ring_buffer.bytes_per_sample
-                        next_word_idx += len(alignments)
-                        await chunk_queue.put(
-                            (pcm_bytes, alignments, clause_wall_ms, idx == len(clauses) - 1, False)
-                        )
-                if not self._active_cancel_event.is_set():
+                        for idx, clause in enumerate(clauses):
+                            if local_cancel.is_set():
+                                break
+                            await _synthesize_clause(clause, idx == 0)
+                if not local_cancel.is_set():
                     await chunk_queue.put(None)
             except asyncio.CancelledError:
                 raise
             finally:
+                self.timers.cancel_ttft_watchdog()
                 producer_done.set()
-                if self._active_cancel_event.is_set() and not chunk_queue.full():
+                if local_cancel.is_set() and not chunk_queue.full():
                     try:
                         chunk_queue.put_nowait(None)
                     except asyncio.QueueFull:
@@ -1352,14 +1792,14 @@ class CallingAgentSession:
             + self._last_latency.arbitration_ms
             + self._last_latency.streaming_asr_ms
             + dag_ms
-            + ttft_ms
+            + measured_llm_ttft_ms
             + tts_ttfb,
         )
         self._last_latency = self._last_latency.model_copy(
             update={
                 "turn_id": turn_id,
                 "intent_dag_ms": round(dag_ms, 3),
-                "llm_ttft_ms": round(ttft_ms, 3),
+                "llm_ttft_ms": round(measured_llm_ttft_ms, 3),
                 "tts_ttfb_ms": round(tts_ttfb, 3),
                 "total_turnaround_ms": round(turnaround_est, 3),
                 "speculative_cache_hit": cache_hit,
@@ -1412,6 +1852,7 @@ _SESSIONS: dict[str, CallingAgentSession] = {}
 _SHARED_CHECKPOINT: RedisCheckpointStore | None = None
 _SHARED_OPENER_CACHE: OpenerAudioCache | None = None
 _WARMUP_TTS: KokoroEngine | None = None
+_SHARED_ASR_MODEL: Any | None = None
 
 ACTIVE_SESSIONS_GAUGE = Gauge("fda_active_sessions", "Active full-duplex calling sessions")
 TURNAROUND_HIST = Histogram("fda_turnaround_ms", "End-to-end conversational turnaround ms")
@@ -1420,7 +1861,7 @@ FLUSH_HIST = Histogram("fda_barge_in_flush_ms", "Audio ring-buffer flush duratio
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _SHARED_CHECKPOINT, _SHARED_OPENER_CACHE, _WARMUP_TTS
+    global _SHARED_CHECKPOINT, _SHARED_OPENER_CACHE, _WARMUP_TTS, _SHARED_ASR_MODEL
     cfg = load_agent_config()
     validate_runtime_secrets(
         secret=cfg.transport.livekit_api_secret,
@@ -1435,10 +1876,50 @@ async def lifespan(_app: FastAPI):
     )
     await _SHARED_CHECKPOINT.connect()
 
+    if cfg.runtime.enable_live_asr_load and _SHARED_ASR_MODEL is None:
+        warmup_asr = await asyncio.to_thread(
+            WhisperStreamingASR,
+            sample_rate_hz=cfg.runtime.sample_rate_hz,
+            load_model=True,
+            cpu_threads=min(4, max(1, int(os.getenv("INFERENCE_NUM_THREADS", "2") or "2"))),
+        )
+        _SHARED_ASR_MODEL = warmup_asr._model
+
+    llm_warmup_task: asyncio.Task[None] | None = None
+    if cfg.reasoning.use_remote_llm and os.getenv("ENV", "development").lower() == "development":
+        async def _warm_remote_llm() -> None:
+            try:
+                import httpx
+
+                base_url = (os.getenv("VLLM_BASE_URL") or cfg.reasoning.primary_url).rstrip("/")
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    await client.post(
+                        f"{base_url}/chat/completions",
+                        json={
+                            "model": cfg.reasoning.primary_model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 1,
+                            "stream": False,
+                        },
+                    )
+                logger.info("remote_llm_warmed", model=cfg.reasoning.primary_model)
+            except Exception as exc:
+                logger.debug("remote_llm_warmup_skipped", error=str(exc))
+
+        llm_warmup_task = asyncio.create_task(_warm_remote_llm(), name="remote-llm-warmup")
+
+    if cfg.runtime.enable_video_arbitration:
+        def _warm_visual_imports() -> None:
+            vc = VisualCuesExtractor(fps=float(cfg.runtime.video_sample_fps))
+            vc.close()
+
+        await asyncio.to_thread(_warm_visual_imports)
+
     _SHARED_OPENER_CACHE = OpenerAudioCache()
     _warmup_registry = load_persona_registry()
     _warmup_persona = _warmup_registry.get(cfg.runtime.default_persona_id)
-    _WARMUP_TTS = KokoroEngine(
+    _WARMUP_TTS = await asyncio.to_thread(
+        KokoroEngine,
         voice=_warmup_persona.voice_id,
         sample_rate_hz=cfg.runtime.outbound_sample_rate_hz,
         first_clause_max_words=cfg.runtime.tts_first_clause_max_words,
@@ -1450,6 +1931,12 @@ async def lifespan(_app: FastAPI):
     _SHARED_OPENER_CACHE.start_background_warmup(_WARMUP_TTS, _warmup_registry)
 
     yield
+    if llm_warmup_task is not None and not llm_warmup_task.done():
+        llm_warmup_task.cancel()
+        try:
+            await llm_warmup_task
+        except asyncio.CancelledError:
+            pass
     for sess in list(_SESSIONS.values()):
         await sess.close()
     _SESSIONS.clear()
@@ -1459,6 +1946,7 @@ async def lifespan(_app: FastAPI):
     if _WARMUP_TTS is not None:
         _WARMUP_TTS.close()
         _WARMUP_TTS = None
+    _SHARED_ASR_MODEL = None
     if _SHARED_CHECKPOINT is not None:
         await _SHARED_CHECKPOINT.close()
         _SHARED_CHECKPOINT = None
@@ -1544,6 +2032,8 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
         checkpoint_store=_SHARED_CHECKPOINT,
         protocol_version=protocol,
         opener_cache=_SHARED_OPENER_CACHE,
+        shared_tts=_WARMUP_TTS,
+        shared_asr_model=_SHARED_ASR_MODEL,
     )
     _SESSIONS[session.session_id] = session
     ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
@@ -1716,7 +2206,8 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
         logger.info("ws_client_disconnected", session_id=session.session_id)
     finally:
         session.datachannel.unregister_sink("ws_client")
-        _SESSIONS.pop(session.session_id, None)
+        if _SESSIONS.get(session.session_id) is session:
+            _SESSIONS.pop(session.session_id, None)
         ACTIVE_SESSIONS_GAUGE.set(len(_SESSIONS))
         await session.close()
 

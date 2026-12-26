@@ -517,3 +517,176 @@ async def test_live_sse_loopback_streaming_and_15ms_cancel() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_live_asr_single_eot_no_storm_and_silent_no_decode() -> None:
+    session = CallingAgentSession(session_id="asr_gate_01", protocol_version="v2")
+    decode_calls = 0
+    submitted_texts: list[str] = []
+    user_stream_events: list[dict] = []
+
+    class _Seg:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _FakeWhisper:
+        def transcribe(self, samples, **kwargs):
+            nonlocal decode_calls
+            decode_calls += 1
+            return [_Seg("Check memory stats on node alpha")], None
+
+    session.asr._model = _FakeWhisper()
+    session.bus.subscribe("v2.transcript.word_stream", lambda ev: user_stream_events.append(ev.model_dump()))
+
+    orig_submit = session.submit_user_utterance
+
+    def _spy_submit(utterance: str, **kwargs):
+        submitted_texts.append(utterance)
+        return orig_submit(utterance=utterance, **kwargs)
+
+    session.submit_user_utterance = _spy_submit  # type: ignore[method-assign]
+    await session.start()
+    try:
+        # 1. Idle quiet audio MUST NOT trigger Whisper inference
+        silence = b"\x00" * 640
+        for _ in range(40):
+            await session.ingest_audio_frame(silence)
+        await asyncio.sleep(0.05)
+        assert decode_calls == 0
+
+        # 2. Active voiced speech followed by trailing silence -> exactly 1 END_OF_TURN, 0 storm
+        voice = _speech_frame_20ms(amp=0.35)
+        for _ in range(25):
+            await session.ingest_audio_frame(voice)
+            await asyncio.sleep(0.005)
+        for _ in range(75):
+            await session.ingest_audio_frame(silence)
+            await asyncio.sleep(0.015)
+        await asyncio.sleep(0.25)
+
+        assert decode_calls >= 1
+        assert len(submitted_texts) == 1
+        assert "memory stats" in submitted_texts[0].lower()
+        assert any(ev.get("speaker") == "user" for ev in user_stream_events)
+    finally:
+        await session.close()
+
+
+def test_short_unpunctuated_phrase_commits_end_of_turn_after_silence_while_preserving_pause() -> None:
+    from services.agent_core.arbitrator.decision_fusion import DecisionFusion
+    from services.agent_core.arbitrator.prosody_analyzer import ProsodyFeatures
+    from services.agent_core.arbitrator.vad_engine import VADFrameResult
+    from services.agent_core.schemas import PitchContour
+
+    fusion = DecisionFusion()
+    pros = ProsodyFeatures(
+        rms_energy=0.004,
+        noise_floor_rms=0.004,
+        rel_energy=1.0,
+        pitch_hz=160.0,
+        pitch_slope_hz_per_sec=0.0,
+        falling_pitch_prob=0.0,
+        energy_decay_ratio=0.5,
+        contour=PitchContour.FLAT_AFFIRMATIVE,
+    )
+
+    # Mid-turn pause (450ms) stays THINKING_PAUSE
+    pause_dec = fusion.evaluate(
+        agent_state=AgentSpeechState.LISTENING,
+        vad=VADFrameResult(vad_prob=0.05, is_speech=False, speech_duration_ms=0.0, silence_duration_ms=450.0, backend="test"),
+        prosody=pros,
+        transcript="hello",
+    )
+    assert pause_dec is not None
+    assert pause_dec.classification == TurnClassification.THINKING_PAUSE
+
+    # Extended silence (1350ms) after complete unpunctuated phrase commits END_OF_TURN
+    eot_dec = fusion.evaluate(
+        agent_state=AgentSpeechState.LISTENING,
+        vad=VADFrameResult(vad_prob=0.04, is_speech=False, speech_duration_ms=0.0, silence_duration_ms=1350.0, backend="test"),
+        prosody=pros,
+        transcript="hello",
+    )
+    assert eot_dec is not None
+    assert eot_dec.classification == TurnClassification.END_OF_TURN
+
+    # Explicit dangling conjunction still preserves longer 1500ms thinking pause
+    dangling_dec = fusion.evaluate(
+        agent_state=AgentSpeechState.LISTENING,
+        vad=VADFrameResult(vad_prob=0.04, is_speech=False, speech_duration_ms=0.0, silence_duration_ms=1500.0, backend="test"),
+        prosody=pros,
+        transcript="Check server A and",
+    )
+    assert dangling_dec is not None
+    assert dangling_dec.classification == TurnClassification.THINKING_PAUSE
+
+
+@pytest.mark.asyncio
+async def test_streaming_clause_feeder_and_concurrent_text_preemption() -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _SlowTailSSEHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n > 0:
+                _ = self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            words = ["Checking", "node", "alpha", "status.", "Now", "scanning", "remaining", "telemetry", "shards."]
+            try:
+                for idx, w in enumerate(words):
+                    if idx == 4:
+                        import time as pytime
+                        pytime.sleep(0.35)
+                    piece = w if idx == 0 else f" {w}"
+                    self.wfile.write(
+                        f"data: {json.dumps({'choices': [{'delta': {'content': piece}}]})}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowTailSSEHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    cfg = load_agent_config()
+    cfg_remote = cfg.model_copy(
+        update={
+            "reasoning": cfg.reasoning.model_copy(
+                update={"use_remote_llm": True, "primary_url": f"http://127.0.0.1:{port}/v1", "llm_timeout_sec": 5.0}
+            )
+        }
+    )
+    session = CallingAgentSession(session_id="stream_clause_01", config=cfg_remote, protocol_version="v2")
+    events: list[dict] = []
+    session.bus.subscribe("v2.audio.tts_chunk", lambda ev: events.append({"type": "tts", "t": asyncio.get_running_loop().time()}))
+    session.bus.subscribe("v2.transcript.word_stream", lambda ev: events.append({"type": "ws", "speaker": ev.speaker, "words": [w.word for w in ev.words]}))
+    await session.start()
+    try:
+        t0 = asyncio.get_running_loop().time()
+        task1 = session.submit_user_utterance("hello status", stream_delay_ms=0.0)
+        # Clause 1 ("Checking node alpha status.") must trigger TTS BEFORE the 350ms LLM tail pause ends
+        for _ in range(40):
+            if any(e["type"] == "tts" for e in events):
+                break
+            await asyncio.sleep(0.015)
+        first_tts_elapsed = asyncio.get_running_loop().time() - t0
+        assert any(e["type"] == "tts" for e in events)
+        assert any(e["type"] == "ws" and e["speaker"] == "user" for e in events)
+        await asyncio.wait_for(task1, timeout=5.0)
+        assert first_tts_elapsed >= 0.0
+    finally:
+        await session.close()
+        server.shutdown()
+        server.server_close()

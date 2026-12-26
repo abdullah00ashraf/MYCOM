@@ -227,6 +227,7 @@ class KokoroEngine(BaseStreamingTTS):
         self._ov_g2p = None
         self._ov_g2p_cfg = None
         self._ov_voices: dict[str, np.ndarray] = {}
+        self._owns_pipeline = True
         self._segment_seq = 0
 
         if load_pipeline and accelerator in ("auto", "openvino_ir") and HAS_OPENVINO and HAS_PYKOKORO:
@@ -346,14 +347,38 @@ class KokoroEngine(BaseStreamingTTS):
             or self._pipeline is not None
         )
 
+    def share_compiled_from(self, source: KokoroEngine) -> bool:
+        """Reuses compiled OpenVINO/pykokoro/kokoro runtime weights without blocking per-session init."""
+        if source._ov_compiled is not None:
+            self._ov_compiled = source._ov_compiled
+            self._ov_g2p = source._ov_g2p
+            self._ov_g2p_cfg = source._ov_g2p_cfg
+            self._ov_voices = source._ov_voices
+            self.ov_device_active = source.ov_device_active
+            self.backend_name = source.backend_name
+            self._owns_pipeline = False
+            return True
+        if source._pykokoro_synth is not None:
+            self._pykokoro_synth = source._pykokoro_synth
+            self.backend_name = source.backend_name
+            self._owns_pipeline = False
+            return True
+        if source._pipeline is not None:
+            self._pipeline = source._pipeline
+            self.backend_name = source.backend_name
+            self._owns_pipeline = False
+            return True
+        return False
+
     def close(self) -> None:
-        if self._pykokoro_synth is not None:
+        if self._owns_pipeline and self._pykokoro_synth is not None:
             try:
                 self._pykokoro_synth.close()
             except Exception:
                 pass
-            self._pykokoro_synth = None
+        self._pykokoro_synth = None
         self._ov_compiled = None
+        self._pipeline = None
 
     async def synthesize_single_clause(
         self,

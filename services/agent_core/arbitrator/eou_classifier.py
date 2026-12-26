@@ -102,10 +102,17 @@ class EOUClassifier:
         if len(tokens) <= 2 and last_token in {"wait", "actually", "um", "uh", "well", "so"}:
             score -= 0.25
 
-        # Gentle silence decay reinforcement after 350ms without continuation
-        if silence_ms > 350.0 and last_token not in _DANGLING_TAIL_WORDS:
-            silence_boost = min(0.14, (silence_ms - 350.0) / 2500.0)
-            score += silence_boost
+        # Gentle silence decay reinforcement up to 850ms preserves mid-turn pauses,
+        # then ramps cleanly so unpunctuated complete phrases still trigger END_OF_TURN.
+        if silence_ms > 350.0:
+            if last_token not in _DANGLING_TAIL_WORDS and not cleaned.endswith(_CONJUNCTION_PAUSE_MARKERS):
+                if silence_ms <= 850.0:
+                    silence_boost = min(0.14, (silence_ms - 350.0) / 2500.0)
+                else:
+                    silence_boost = min(0.46, 0.14 + ((silence_ms - 850.0) / 500.0) * 0.32)
+                score += silence_boost
+            elif silence_ms >= 2200.0:
+                score += min(0.65, 0.35 + (silence_ms - 2200.0) / 1000.0)
 
         heuristic_prob = float(np.clip(score, 0.02, 0.98))
 

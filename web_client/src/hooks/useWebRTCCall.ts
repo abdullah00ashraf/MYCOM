@@ -52,6 +52,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
   const botAnalyserRef = useRef<AnalyserNode | null>(null);
   const videoTimerRef = useRef<number | null>(null);
   const fpsModeRef = useRef<'idle_1fps' | 'active_2fps'>('idle_1fps');
+  const lastUiLevelAtRef = useRef(0);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
   const [state, setState] = useState<WebRTCCallState>({
     inCall: false,
@@ -116,16 +119,16 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
   }, []);
 
   const startCall = useCallback(
-    async (withVideo = false) => {
+    async (withVideo = false): Promise<boolean> => {
       setState((prev) => ({ ...prev, mediaError: null }));
       try {
-        if (options.livekitUrl && options.livekitToken) {
+        if (optionsRef.current.livekitUrl && optionsRef.current.livekitToken) {
           const room = new Room({ adaptiveStream: true, dynacast: true });
           room.on(RoomEvent.DataReceived, (payload: Uint8Array) => {
             const text = new TextDecoder().decode(payload);
-            options.onDataChannelMessage?.(text);
+            optionsRef.current.onDataChannelMessage?.(text);
           });
-          await room.connect(options.livekitUrl, options.livekitToken);
+          await room.connect(optionsRef.current.livekitUrl, optionsRef.current.livekitToken);
           await room.localParticipant.setMicrophoneEnabled(true);
           if (withVideo) {
             await room.localParticipant.setCameraEnabled(true);
@@ -139,7 +142,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
             aecActive: true,
             transportMode: 'livekit_sfu',
           }));
-          return;
+          return true;
         }
 
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -167,6 +170,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         const capCtx = new AudioCtx({ sampleRate: 16000 });
         captureCtxRef.current = capCtx;
         await capCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
+        if (capCtx.state === 'suspended') {
+          await capCtx.resume();
+        }
         const source = capCtx.createMediaStreamSource(stream);
         const micAnalyser = capCtx.createAnalyser();
         micAnalyser.fftSize = 256;
@@ -178,8 +184,12 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
             const level = Math.min(1, msg.rms * 8);
             const nextFps = level > 0.15 ? 'active_2fps' : 'idle_1fps';
             fpsModeRef.current = nextFps;
-            setState((prev) => ({ ...prev, inputLevel: level, videoFpsMode: nextFps }));
-            options.onAudioFrame?.(arrayBufferToBase64(msg.pcmBuffer), Date.now());
+            const nowMs = performance.now();
+            if (nowMs - lastUiLevelAtRef.current >= 100) {
+              lastUiLevelAtRef.current = nowMs;
+              setState((prev) => ({ ...prev, inputLevel: level, videoFpsMode: nextFps }));
+            }
+            optionsRef.current.onAudioFrame?.(arrayBufferToBase64(msg.pcmBuffer), Date.now());
           }
         };
         source.connect(micAnalyser);
@@ -189,6 +199,9 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         const playCtx = new AudioCtx({ sampleRate: 24000 });
         playbackCtxRef.current = playCtx;
         await playCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
+        if (playCtx.state === 'suspended') {
+          await playCtx.resume();
+        }
         const playNode = new AudioWorkletNode(playCtx, 'duplex-playback-processor');
         const botAnalyser = playCtx.createAnalyser();
         botAnalyser.fftSize = 256;
@@ -196,7 +209,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         playNode.port.onmessage = (ev) => {
           const msg = ev.data as { type: string; playedMs?: number; turnId?: string };
           if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
-            options.onPlaybackAck?.(msg.playedMs, msg.turnId);
+            optionsRef.current.onPlaybackAck?.(msg.playedMs, msg.turnId);
           }
         };
         playNode.connect(botAnalyser);
@@ -204,7 +217,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         playbackNodeRef.current = playNode;
 
         // Adaptive 1-2 FPS video keyframe sampler over canvas
-        if (withVideo && options.onVideoFrame) {
+        if (withVideo && optionsRef.current.onVideoFrame) {
           const canvas = document.createElement('canvas');
           canvas.width = 384;
           canvas.height = 288;
@@ -221,7 +234,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
             const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
             const jpegB64 = dataUrl.split(',')[1] ?? '';
             if (jpegB64) {
-              options.onVideoFrame?.(jpegB64, 384, 288, now);
+              optionsRef.current.onVideoFrame?.(jpegB64, 384, 288, now);
             }
           }, 250);
         }
@@ -234,12 +247,14 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
           aecActive: true,
           transportMode: 'webrtc_local_ws',
         }));
+        return true;
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Unable to initialize WebRTC media';
         setState((prev) => ({ ...prev, mediaError: message }));
+        return false;
       }
     },
-    [options]
+    []
   );
 
   const toggleMic = useCallback(() => {

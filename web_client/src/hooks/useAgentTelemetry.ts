@@ -47,6 +47,7 @@ const DEFAULT_API_BASE =
 
 export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetryOptions) {
   const wsRef = useRef<WebSocket | null>(null);
+  const connectInFlightRef = useRef<Promise<void> | null>(null);
   const manualCloseRef = useRef(false);
   const reconnectAttemptRef = useRef(0);
   const reconnectTimerRef = useRef<number | null>(null);
@@ -196,79 +197,103 @@ export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetry
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       return;
     }
+    if (connectInFlightRef.current) {
+      return connectInFlightRef.current;
+    }
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     manualCloseRef.current = false;
     let token = optionsRef.current?.authToken ?? process.env.NEXT_PUBLIC_AGENT_AUTH_TOKEN ?? '';
-    if (!token) {
-      try {
-        const httpBase = DEFAULT_API_BASE.replace(/\/$/, '');
-        const res = await fetch(`${httpBase}/auth/token?session_id=${encodeURIComponent(sessionId)}`, {
-          method: 'POST',
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { token?: string };
-          token = data.token ?? '';
+    const connectPromise = (async () => {
+      if (!token) {
+        try {
+          const httpBase = DEFAULT_API_BASE.replace(/\/$/, '');
+          const res = await fetch(`${httpBase}/auth/token?session_id=${encodeURIComponent(sessionId)}`, {
+            method: 'POST',
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { token?: string };
+            token = data.token ?? '';
+          }
+        } catch {
+          // Leave empty so WS reports connection state cleanly
         }
-      } catch {
-        // Leave empty so WS reports connection state cleanly
+      }
+      const params = new URLSearchParams({ protocol: 'v2' });
+      if (token) params.set('token', token);
+      const url = `${DEFAULT_WS_BASE.replace(/\/$/, '')}/ws/call/${encodeURIComponent(sessionId)}?${params.toString()}`;
+
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(url);
+        wsRef.current = ws;
+        let settled = false;
+
+        ws.onopen = () => {
+          if (wsRef.current !== ws) {
+            ws.close();
+            return;
+          }
+          reconnectAttemptRef.current = 0;
+          setState((prev) => ({
+            ...prev,
+            connected: true,
+            botState: 'CONNECTING',
+            stateReason: 'ws_connected',
+            connectionError: null,
+          }));
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+
+        ws.onmessage = (event) => {
+          if (wsRef.current !== ws) return;
+          if (typeof event.data === 'string') {
+            handlePayload(event.data);
+          }
+        };
+
+        ws.onerror = () => {
+          if (wsRef.current !== ws) return;
+          setState((prev) => ({
+            ...prev,
+            connected: false,
+            connectionError: `WebSocket connection error at ${DEFAULT_WS_BASE}`,
+          }));
+          if (!settled) {
+            settled = true;
+            reject(new Error(`WebSocket connection error at ${DEFAULT_WS_BASE}`));
+          }
+        };
+
+        ws.onclose = () => {
+          if (wsRef.current !== ws) return;
+          setState((prev) => ({ ...prev, connected: false }));
+          if (!settled) {
+            settled = true;
+            reject(new Error(`WebSocket closed before open at ${DEFAULT_WS_BASE}`));
+          }
+          if (!manualCloseRef.current && reconnectAttemptRef.current < 5) {
+            const delayMs = Math.min(8000, 500 * 2 ** reconnectAttemptRef.current);
+            reconnectAttemptRef.current += 1;
+            reconnectTimerRef.current = window.setTimeout(() => {
+              void connect().catch(() => undefined);
+            }, delayMs);
+          }
+        };
+      });
+    })();
+    connectInFlightRef.current = connectPromise;
+    try {
+      await connectPromise;
+    } finally {
+      if (connectInFlightRef.current === connectPromise) {
+        connectInFlightRef.current = null;
       }
     }
-    const params = new URLSearchParams({ protocol: 'v2' });
-    if (token) params.set('token', token);
-    const url = `${DEFAULT_WS_BASE.replace(/\/$/, '')}/ws/call/${encodeURIComponent(sessionId)}?${params.toString()}`;
-
-    await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(url);
-      wsRef.current = ws;
-      let settled = false;
-
-      ws.onopen = () => {
-        reconnectAttemptRef.current = 0;
-        setState((prev) => ({
-          ...prev,
-          connected: true,
-          botState: 'CONNECTING',
-          stateReason: 'ws_connected',
-          connectionError: null,
-        }));
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
-      };
-
-      ws.onmessage = (event) => {
-        if (typeof event.data === 'string') {
-          handlePayload(event.data);
-        }
-      };
-
-      ws.onerror = () => {
-        setState((prev) => ({
-          ...prev,
-          connected: false,
-          connectionError: `WebSocket connection error at ${DEFAULT_WS_BASE}`,
-        }));
-        if (!settled) {
-          settled = true;
-          reject(new Error(`WebSocket connection error at ${DEFAULT_WS_BASE}`));
-        }
-      };
-
-      ws.onclose = () => {
-        setState((prev) => ({ ...prev, connected: false }));
-        if (!settled) {
-          settled = true;
-          reject(new Error(`WebSocket closed before open at ${DEFAULT_WS_BASE}`));
-        }
-        if (!manualCloseRef.current && reconnectAttemptRef.current < 5) {
-          const delayMs = Math.min(8000, 500 * 2 ** reconnectAttemptRef.current);
-          reconnectAttemptRef.current += 1;
-          reconnectTimerRef.current = window.setTimeout(() => {
-            void connect().catch(() => undefined);
-          }, delayMs);
-        }
-      };
-    });
   }, [handlePayload, sessionId]);
 
   const disconnect = useCallback(() => {

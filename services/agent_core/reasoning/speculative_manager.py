@@ -156,6 +156,49 @@ class SpeculativeManager:
         ttft_ms = first_token_ms if first_token_ms is not None else (time.perf_counter_ns() - t0) / 1_000_000.0
         return False, tokens, round(ttft_ms, 3)
 
+    async def prepare_token_iterator(
+        self,
+        store: DualHorizonStore,
+        dag: IntentDAGManager,
+        utterance: str,
+        tool_outputs: dict[str, Any] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        extra_context: str = "",
+        omni_packet: Any | None = None,
+    ) -> tuple[bool, list[str] | None, Any | None, float]:
+        """Returns either cached draft tokens or a live async token iterator without whole-reply buffering."""
+        t0 = time.perf_counter_ns()
+        sig = self.prompt_assembler.compute_context_signature(dag, utterance)
+
+        if self._draft is not None and self._draft.signature == sig and omni_packet is None:
+            draft = self._draft
+            self._draft = None
+            if draft.task is not None and not draft.completed and not draft.tokens:
+                try:
+                    await asyncio.wait_for(asyncio.shield(draft.task), timeout=0.05)
+                except asyncio.TimeoutError:
+                    pass
+            if draft.task is not None and not draft.completed:
+                await draft.task
+            ttft_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return True, list(draft.tokens), None, round(ttft_ms, 3)
+
+        await self.cancel_prefetch()
+        messages = self.prompt_assembler.build_messages(
+            store,
+            dag,
+            latest_user_utterance=utterance,
+            extra_context=extra_context,
+            omni_packet=omni_packet,
+        )
+        token_iter = self.llm_client.stream_response(
+            messages=messages,
+            dag=dag,
+            tool_outputs=tool_outputs,
+            cancel_event=cancel_event,
+        )
+        return False, None, token_iter, 0.0
+
     async def cancel_prefetch(self) -> bool:
         """Aborts any running speculative prefetch task cleanly."""
         if self._draft is None:

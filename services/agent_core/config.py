@@ -245,6 +245,8 @@ def load_agent_config(config_dir: Path | None = None) -> AgentConfig:
     reasoning_raw["primary_model"] = os.getenv("VLLM_PRIMARY_MODEL", reasoning_raw["primary_model"])
     reasoning_raw["reconciler_url"] = os.getenv("VLLM_RECONCILER_URL", reasoning_raw["reconciler_url"])
     reasoning_raw["reconciler_model"] = os.getenv("VLLM_RECONCILER_MODEL", reasoning_raw["reconciler_model"])
+    if "LLM_TIMEOUT_SEC" in os.environ:
+        reasoning_raw["llm_timeout_sec"] = float(os.environ["LLM_TIMEOUT_SEC"])
     if "RECONCILER_TIMEOUT_MS" in os.environ:
         reasoning_raw["reconciler_timeout_ms"] = float(os.environ["RECONCILER_TIMEOUT_MS"])
 
