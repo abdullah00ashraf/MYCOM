@@ -138,8 +138,8 @@ class VADEngine:
         raw_peak = float(np.max(np.abs(samples)))
         rms = float(np.sqrt(np.mean(x * x) + 1e-12))
 
-        # Preserve near-silence floor so stationary background noise is not amplified
-        if rms < 0.005:
+        # Preserve quiet room/hum floor so stationary background noise & laptop fan never trigger false speech
+        if rms < 0.009:
             return x
 
         # Soft-limit clipped or overdriven mics before envelope normalization
@@ -153,8 +153,10 @@ class VADEngine:
         desired_gain = target_rms / max(self._agc_rms, 0.02)
         gain = float(np.clip(desired_gain, 0.35, 2.2))
 
-        # Avoid boosting high-flatness broadband noise (coughs / white bursts) into false speech
-        if rms > 0.04 and gain > 1.0:
+        # Avoid boosting weak ambient sound or high-flatness broadband noise into false speech
+        if rms < 0.020 and gain > 1.35:
+            gain = 1.35
+        elif rms > 0.04 and gain > 1.0:
             gain = min(gain, 1.4)
 
         scaled = x * gain

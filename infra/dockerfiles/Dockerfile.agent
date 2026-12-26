@@ -16,6 +16,8 @@ WORKDIR /app
 COPY pyproject.toml ./
 COPY services ./services
 COPY config ./config
+COPY contracts ./contracts
+COPY training/artifacts ./training/artifacts
 
 RUN pip install --no-cache-dir -e .
 

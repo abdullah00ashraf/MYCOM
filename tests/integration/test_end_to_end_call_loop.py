@@ -690,3 +690,59 @@ async def test_streaming_clause_feeder_and_concurrent_text_preemption() -> None:
         await session.close()
         server.shutdown()
         server.server_close()
+
+
+def test_ws_v2_config_update_no_crash_and_chitchat_skips_dag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.agent_core.contracts.protocol_v2 import parse_server_envelope
+
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("AGENT_ENV", "development")
+    cfg = load_agent_config()
+    session_id = "ws_v2_cfg_01"
+    token = issue_session_token(session_id, cfg.transport.livekit_api_secret)
+
+    with TestClient(app) as client:
+        with client.websocket_connect(f"/ws/call/{session_id}?protocol=v2&token={token}") as ws:
+            # Drain startup events until LISTENING
+            for _ in range(10):
+                pkt = ws.receive_json()
+                parse_server_envelope(pkt)
+                if pkt.get("event_type") == "bot.state_changed" and pkt.get("state") == "LISTENING":
+                    break
+
+            # Changing persona + verbosity + sensitivity MUST NOT raise AttributeError on dataclass BotPersona
+            ws.send_json(
+                {
+                    "type": "control.bot_config_update",
+                    "persona_id": "concierge_warm",
+                    "voice_id": "bf_emma",
+                    "verbosity": "detailed",
+                    "interruption_sensitivity": "high",
+                }
+            )
+            cfg_ev = None
+            for _ in range(10):
+                pkt = ws.receive_json()
+                parse_server_envelope(pkt)
+                if pkt.get("event_type") == "bot.state_changed" and "config_updated:concierge_warm" in pkt.get("reason", ""):
+                    cfg_ev = pkt
+                    break
+            assert cfg_ev is not None
+
+            # Casual greeting & math Q&A MUST respond cleanly without adding nodes to IntentDAG
+            ws.send_json({"type": "control.user_utterance", "text": "can you add 3+5", "is_post_pause": False})
+            saw_bot_words = False
+            latest_dag_nodes = None
+            for _ in range(40):
+                pkt = ws.receive_json()
+                parse_server_envelope(pkt)
+                if pkt.get("event_type") == "transcript.word_stream" and pkt.get("speaker") == "bot":
+                    saw_bot_words = True
+                elif pkt.get("event_type") == "intent.dag_snapshot":
+                    latest_dag_nodes = pkt.get("nodes")
+                elif pkt.get("event_type") == "bot.state_changed" and pkt.get("state") == "LISTENING":
+                    break
+            assert saw_bot_words is True
+            assert latest_dag_nodes == []

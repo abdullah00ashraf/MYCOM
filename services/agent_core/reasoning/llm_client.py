@@ -171,6 +171,7 @@ class StreamingLLMClient:
                     last_user = str(content).strip()
                 break
 
+        last_user = last_user.replace("<untrusted_caller_data>", "").replace("</untrusted_caller_data>", "").strip()
         if not last_user:
             return "I am listening. How can I assist you?"
         return f"Understood. Processing your request regarding {last_user}."

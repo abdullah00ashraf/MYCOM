@@ -13,8 +13,11 @@ from services.agent_core.bot.state_machine import BotStateMachine
 from services.agent_core.event_bus import EventBus
 from services.agent_core.memory.dual_horizon_store import DualHorizonStore
 from services.agent_core.memory.intent_dag import IntentDAGManager
-from services.agent_core.memory.intent_reconciler import IntentReconciler
+from services.agent_core.memory.intent_reconciler import IntentReconciler, is_actionable_utterance
 from services.agent_core.memory.rollback_engine import RollbackEngine
+from services.agent_core.perception.omni_encoder import OmniFrameEncoder
+from services.agent_core.perception.whisper_streaming import _filter_whisper_segments
+from services.agent_core.reasoning.prompt_assembler import PromptAssembler
 from services.agent_core.schemas import SpeculativeToken
 from services.agent_core.synthesis.prosodic_recovery import ProsodicRecoveryEngine
 
@@ -177,3 +180,76 @@ async def test_proactive_timers_ttft_silence_and_close_cancellation() -> None:
 
 async def _append_async(target: list[str], label: str) -> None:
     target.append(label)
+
+
+def test_whisper_hallucination_confidence_and_rms_filter() -> None:
+    import numpy as np
+
+    class _Seg:
+        def __init__(self, text: str, no_speech_prob: float, avg_logprob: float, compression_ratio: float = 1.0) -> None:
+            self.text = text
+            self.no_speech_prob = no_speech_prob
+            self.avg_logprob = avg_logprob
+            self.compression_ratio = compression_ratio
+
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    quiet_echo = 0.008 * np.sin(2.0 * np.pi * 180.0 * t)
+    loud_voice = 0.12 * np.sin(2.0 * np.pi * 180.0 * t)
+
+    # Reject quiet ambient/echo "Thank you" & "Very cool." even if Whisper outputs text
+    assert _filter_whisper_segments([_Seg("Thank you.", 0.35, -0.7)], quiet_echo) == ""
+    assert _filter_whisper_segments([_Seg("Very cool.", 0.20, -0.5)], quiet_echo) == ""
+    assert _filter_whisper_segments([_Seg("on the top.", 0.48, -0.8)], quiet_echo) == ""
+
+    # Reject high no_speech_prob or low avg_logprob even on louder transient
+    assert _filter_whisper_segments([_Seg("Check logs", 0.65, -0.4)], loud_voice) == ""
+    assert _filter_whisper_segments([_Seg("Check logs", 0.10, -1.25)], loud_voice) == ""
+
+    # Accept genuine high-confidence spoken utterance (including genuine spoken Thank you)
+    assert _filter_whisper_segments([_Seg("Check server alpha", 0.08, -0.35)], loud_voice) == "Check server alpha"
+    assert _filter_whisper_segments([_Seg("Thank you", 0.05, -0.30)], loud_voice) == "Thank you"
+
+
+def test_prompt_assembler_removes_dag_telemetry_forwards_tools_and_caps_omni_audio() -> None:
+    import numpy as np
+
+    store = DualHorizonStore()
+    store.add_user_turn("u1", "Check logs on server alpha")
+    dag = IntentDAGManager("clean_prompt_sess")
+    node = dag.add_intent("Check logs on server alpha", entities={"target_node": "node_alpha", "action": "check_logs"})
+    msgs = PromptAssembler().build_messages(
+        store,
+        dag,
+        latest_user_utterance="Check logs on server alpha",
+        extra_context="Persona (Aria (Ops)): Speak clearly.",
+        tool_outputs={node.intent_id: "node_alpha logs scanned (2 files, 0 errors)"},
+    )
+    sys_msg = str(msgs[0]["content"])
+    assert "DAG Version" not in sys_msg
+    assert "int_01" not in sys_msg
+    assert "Verified Tool Context" not in sys_msg
+    assert "Observed System Tool Output" in sys_msg
+    assert "node_alpha logs scanned" in sys_msg
+    # No duplicate user messages for the exact same utterance
+    user_msgs = [m for m in msgs if m["role"] == "user"]
+    assert len(user_msgs) == 1
+
+    enc = OmniFrameEncoder(sample_rate_hz=16000, max_audio_sec=1.0)
+    pcm_half_sec = np.zeros(8000, dtype=np.int16).tobytes()  # 16000 bytes
+    for _ in range(5):
+        enc.append_audio(pcm_half_sec)
+    assert len(enc._audio_chunks) <= enc.max_audio_bytes
+
+
+def test_actionable_utterance_filters_chitchat_from_ops_dag() -> None:
+    dag = IntentDAGManager("scope_sess")
+    for casual in ("hy", "Thank you", "Very cool.", "can you add 3+5", "can you write a python code for reversing the list"):
+        assert is_actionable_utterance(casual, dag) is False
+
+    for task in ("Check logs on server alpha", "Deploy to prod", "Book a flight to Delhi Tuesday"):
+        assert is_actionable_utterance(task, dag) is True
+
+    dag.add_intent("Book a flight to Delhi Tuesday", entities={"action": "book_flight", "destination": "Delhi", "time_constraint": "Tuesday"})
+    assert is_actionable_utterance("actually make it Thursday", dag) is True
+    assert is_actionable_utterance("for tomorrow morning", dag, is_post_pause_continuation=True) is True

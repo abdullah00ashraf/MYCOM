@@ -69,6 +69,7 @@ class SpeculativeManager:
             dag,
             latest_user_utterance=utterance,
             extra_context=extra_context,
+            tool_outputs=tool_outputs,
         )
         cancel_event = asyncio.Event()
         draft = SpeculativeDraft(
@@ -140,6 +141,7 @@ class SpeculativeManager:
             latest_user_utterance=utterance,
             extra_context=extra_context,
             omni_packet=omni_packet,
+            tool_outputs=tool_outputs,
         )
         tokens: list[str] = []
         first_token_ms: float | None = None
@@ -190,6 +192,7 @@ class SpeculativeManager:
             latest_user_utterance=utterance,
             extra_context=extra_context,
             omni_packet=omni_packet,
+            tool_outputs=tool_outputs,
         )
         token_iter = self.llm_client.stream_response(
             messages=messages,

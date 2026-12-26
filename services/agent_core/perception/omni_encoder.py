@@ -21,9 +21,15 @@ class OmniTurnPacket:
 class OmniFrameEncoder:
     """Packages rolling 16 kHz PCM audio and 1-2 FPS JPEG keyframes into multimodal turn packets."""
 
-    def __init__(self, max_frames_per_turn: int = 8, sample_rate_hz: int = 16000) -> None:
+    def __init__(
+        self,
+        max_frames_per_turn: int = 8,
+        sample_rate_hz: int = 16000,
+        max_audio_sec: float = 8.0,
+    ) -> None:
         self.max_frames_per_turn = max(1, max_frames_per_turn)
         self.sample_rate_hz = sample_rate_hz
+        self.max_audio_bytes = max(3200, int(max(1.0, max_audio_sec) * sample_rate_hz * 2))
         self._audio_chunks = bytearray()
         self._frames: deque[str] = deque(maxlen=self.max_frames_per_turn)
 
@@ -34,6 +40,10 @@ class OmniFrameEncoder:
     def append_audio(self, pcm_s16le: bytes) -> None:
         if pcm_s16le:
             self._audio_chunks.extend(pcm_s16le)
+            if len(self._audio_chunks) > self.max_audio_bytes:
+                trim = len(self._audio_chunks) - self.max_audio_bytes
+                trim += trim % 2
+                del self._audio_chunks[:trim]
 
     def append_video_frame(self, frame: MediaVideoFrame) -> None:
         if frame.jpeg_bytes:

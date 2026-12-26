@@ -88,24 +88,52 @@ def extract_entities(text: str) -> dict[str, Any]:
     if time_match:
         entities["time_constraint"] = time_match.group(1)
 
-    if "log" in lower:
+    if re.search(r"\blogs?\b", lower):
         entities["action"] = "check_logs"
-    elif "memory" in lower or "ram" in lower:
+    elif re.search(r"\b(?:memory|ram)\b", lower):
         entities["action"] = "get_memory_stats"
-    elif "cpu" in lower:
+    elif re.search(r"\bcpu\b", lower):
         entities["action"] = "get_cpu_stats"
-    elif "deploy" in lower or "push" in lower:
+    elif re.search(r"\b(?:deploy|push)\b", lower):
         entities["action"] = "deploy"
-    elif "flight" in lower or "book" in lower:
+    elif re.search(r"\b(?:flight|book)\b", lower):
         entities["action"] = "book_flight"
-    elif "notify" in lower or "message" in lower or "qa" in lower:
+    elif re.search(r"\b(?:notify|qa)\b", lower) or ("channel" in lower and "message" in lower):
         entities["action"] = "notify_channel"
-        if "qa" in lower:
+        if re.search(r"\bqa\b", lower):
             entities["channel"] = "qa"
-    elif "check" in lower or "pull" in lower:
+    elif re.search(r"\b(?:check|pull)\b", lower) and (
+        entities or any(tok in lower for tok in ("node", "server", "service", "cluster", "billing", "latency"))
+    ):
         entities["action"] = "inspect"
 
     return entities
+
+
+def is_actionable_utterance(
+    text: str,
+    dag: IntentDAGManager,
+    is_post_pause_continuation: bool = False,
+) -> bool:
+    """Distinguishes actionable/multi-context tasks from casual chitchat or general Q&A."""
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    if extract_entities(cleaned):
+        return True
+    if _STACK_SPLIT_PATTERN.search(cleaned):
+        return True
+    lower = cleaned.lower().lstrip(".,…— ")
+    has_active_or_pending = bool(dag.active_intents() or dag.pending_intents())
+    if is_post_pause_continuation and has_active_or_pending:
+        return True
+    if has_active_or_pending and (
+        any(cue in lower for cue in _SUPERSEDE_CUES)
+        or any(lower.startswith(p) for p in _REFINEMENT_PREFIXES)
+        or cleaned.startswith("...")
+    ):
+        return True
+    return False
 
 
 _CONFLICT_SLOTS = (

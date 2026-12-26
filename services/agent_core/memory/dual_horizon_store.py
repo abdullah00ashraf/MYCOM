@@ -174,6 +174,24 @@ class DualHorizonStore:
         self._last_dropped_suffix = ""
         return self.snapshot()
 
+    def replace_last_assistant_display(self, turn_id: str, display_text: str) -> None:
+        """Updates a completed (non-interrupted) assistant turn in history with rich text/code."""
+        cleaned = redact_pii(display_text.strip())
+        if not cleaned:
+            return
+        for idx in range(len(self._committed_history) - 1, -1, -1):
+            item = self._committed_history[idx]
+            if item.turn_id == turn_id and item.role == "assistant" and not item.interrupted:
+                self._committed_history[idx] = CommittedTurn(
+                    turn_id=item.turn_id,
+                    role=item.role,
+                    text=cleaned,
+                    timestamp_ms=item.timestamp_ms,
+                    interrupted=False,
+                )
+                self._last_committed_after_rollback = cleaned
+                return
+
     def pop_recovery_if_valid(self, now_monotonic: float | None = None) -> list[SpeculativeToken]:
         """Returns discarded suffix tokens if within the 6-second TTL, otherwise clears cache."""
         if self._recovery_cache is None:

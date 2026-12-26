@@ -57,7 +57,7 @@ from services.agent_core.contracts.protocol_v2 import (
 from services.agent_core.event_bus import EventBus, Plane
 from services.agent_core.memory.dual_horizon_store import DualHorizonStore
 from services.agent_core.memory.intent_dag import IntentDAGManager
-from services.agent_core.memory.intent_reconciler import IntentReconciler
+from services.agent_core.memory.intent_reconciler import IntentReconciler, is_actionable_utterance
 from services.agent_core.memory.redis_checkpoint import RedisCheckpointStore
 from services.agent_core.memory.rollback_engine import RollbackEngine
 from services.agent_core.perception.omni_encoder import OmniFrameEncoder
@@ -154,6 +154,36 @@ def _text_to_streamed_words(text: str, *, status: str = "spoken") -> list[Stream
     return words
 
 
+def _raw_reply_to_display_words(text: str) -> list[StreamedWord]:
+    """Splits final screen text into StreamedWord entries, keeping fenced code blocks intact."""
+    words: list[StreamedWord] = []
+    cursor = 0.0
+    parts = re.split(r"(```[\s\S]*?```)", text.strip())
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        if chunk.startswith("```") and chunk.endswith("```"):
+            words.append(StreamedWord(word=chunk, start_ms=cursor, end_ms=cursor + 120.0, status="spoken"))
+            cursor += 120.0
+        else:
+            for raw in chunk.split():
+                w = raw.strip()
+                if not w:
+                    continue
+                words.append(StreamedWord(word=w, start_ms=cursor, end_ms=cursor + 120.0, status="spoken"))
+                cursor += 120.0
+    return words
+
+
+def _decode_jpeg_to_rgb(jpeg_bytes: bytes) -> np.ndarray:
+    import io
+    from PIL import Image
+
+    with Image.open(io.BytesIO(jpeg_bytes)) as img:
+        return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
 _DANGLING_CLAUSE_WORDS = frozenset({"the", "a", "an", "to", "for", "of", "on", "in", "at", "with", "and", "or"})
 _ASR_BLANK_TAGS = frozenset({"", ".", "..", "...", "-", "[blank_audio]", "[inaudible]", "[silence]", "(silence)"})
 
@@ -174,6 +204,7 @@ async def _iter_streaming_clauses(
     clause_max_words: int,
     cancel_event: asyncio.Event | None = None,
     on_first_token: Callable[[], None] | None = None,
+    raw_collector: list[str] | None = None,
 ) -> AsyncIterator[str]:
     sanitizer = StreamingSpeechSanitizer()
     buf = ""
@@ -225,6 +256,8 @@ async def _iter_streaming_clauses(
             seen_first = True
             if on_first_token is not None:
                 on_first_token()
+        if raw_collector is not None and tok:
+            raw_collector.append(tok)
         cleaned = sanitizer.push(tok)
         if cleaned:
             buf += cleaned
@@ -427,6 +460,8 @@ class CallingAgentSession:
         self._latest_eou_score = 0.0
         self._latest_interrupt_score = 0.0
         self._ws_rtt_ms = 0.0
+        self._bot_playback_ended_at_mono = 0.0
+        self._last_bot_output_rms = 0.0
 
     async def start(self) -> None:
         self.datachannel.attach()
@@ -591,13 +626,19 @@ class CallingAgentSession:
         interruption_sensitivity: str | None = None,
     ) -> None:
         target_id = persona_id or self.bot_fsm.persona.persona_id
-        updated = self.bot_fsm.set_persona(target_id, voice_id=voice_id)
-        if verbosity in ("concise", "balanced", "detailed"):
-            updated = updated.model_copy(update={"verbosity": verbosity})
-        if interruption_sensitivity in ("low", "medium", "high"):
-            updated = updated.model_copy(update={"interruption_sensitivity": interruption_sensitivity})
-        self.bot_fsm._persona = updated  # keep active FSM sensitivity/verbosity synced cleanly
+        updated = self.bot_fsm.set_persona(
+            target_id,
+            voice_id=voice_id,
+            verbosity=verbosity,
+            interruption_sensitivity=interruption_sensitivity,
+        )
         self.tts.set_voice(updated.voice_id)
+        if updated.verbosity == "concise":
+            self.llm.max_tokens = min(self.config.reasoning.max_tokens, 240)
+        elif updated.verbosity == "detailed":
+            self.llm.max_tokens = max(self.config.reasoning.max_tokens, 560)
+        else:
+            self.llm.max_tokens = max(self.config.reasoning.max_tokens, 340)
         self.fusion.settings.interrupt_score.theta_hard_barge_in = sensitivity_to_barge_threshold(
             updated.interruption_sensitivity
         )
@@ -631,6 +672,11 @@ class CallingAgentSession:
         await self.cancel_active_response()
 
         async with self._turn_lock:
+            # Re-assert cancellation inside _turn_lock in case the confirmation prompt task
+            # was scheduled between publishing v2.control.confirmation_required and lock handoff.
+            self._active_cancel_event.set()
+            await self.webrtc.flush_outbound_on_barge_in()
+            await self.cancel_active_response()
             res = await self.confirm_tool_execution(
                 intent_id=matched_intent_id,
                 approved=approved,
@@ -819,6 +865,7 @@ class CallingAgentSession:
         )
 
         # Track 0/1 v2 events (safe: DataChannelSync drops v2 topics in legacy v1 sessions)
+        has_streamed_words = bool(prior_tokens or dh_state.speculative_tokens)
         await self.bus.publish_immediate(
             Plane.CONTROL,
             "v2.control.barge_in_flush",
@@ -829,7 +876,7 @@ class CallingAgentSession:
                 flush_ms=round(receipt.flush_duration_ms, 3),
             ),
         )
-        if prior_tokens or dh_state.speculative_tokens:
+        if has_streamed_words:
             source_toks = dh_state.speculative_tokens or prior_tokens
             word_states = [
                 StreamedWord(
@@ -852,23 +899,30 @@ class CallingAgentSession:
                         is_final=True,
                     ),
                 )
-        await self.bus.publish_immediate(
-            Plane.DATA,
-            "v2.transcript.rollback_applied",
-            TranscriptRollbackAppliedEvent(
+            await self.bus.publish_immediate(
+                Plane.DATA,
+                "v2.transcript.rollback_applied",
+                TranscriptRollbackAppliedEvent(
+                    turn_id=active_turn,
+                    interrupted_at_ms=round(played_ms, 2),
+                    committed_text=dh_state.committed_transcript_after_rollback,
+                    dropped_unspoken_text=dropped_suffix,
+                    flush_ms=round(receipt.flush_duration_ms, 3),
+                ),
+            )
+            await self.bot_fsm.transition(
+                "RECOVERING_BARGE_IN",
+                "hard_barge_in",
                 turn_id=active_turn,
-                interrupted_at_ms=round(played_ms, 2),
-                committed_text=dh_state.committed_transcript_after_rollback,
-                dropped_unspoken_text=dropped_suffix,
-                flush_ms=round(receipt.flush_duration_ms, 3),
-            ),
-        )
-        await self.bot_fsm.transition(
-            "RECOVERING_BARGE_IN",
-            "hard_barge_in",
-            turn_id=active_turn,
-            audio_rms=0.0,
-        )
+                audio_rms=0.0,
+            )
+        else:
+            await self.bot_fsm.transition(
+                "LISTENING",
+                "pre_stream_preempt",
+                turn_id=active_turn,
+                audio_rms=0.0,
+            )
 
         self._last_latency = self._last_latency.model_copy(
             update={
@@ -917,6 +971,21 @@ class CallingAgentSession:
                             ),
                         )
             elif is_final:
+                if (
+                    self.protocol_version == "v2"
+                    and self._asr_stream_turn_id
+                    and self._last_emitted_user_partial
+                ):
+                    await self.bus.publish_immediate(
+                        Plane.DATA,
+                        "v2.transcript.word_stream",
+                        TranscriptWordStreamEvent(
+                            turn_id=self._asr_stream_turn_id,
+                            speaker="user",
+                            words=[],
+                            is_final=True,
+                        ),
+                    )
                 self._reset_asr_turn_state()
                 return
 
@@ -990,7 +1059,8 @@ class CallingAgentSession:
         self._latest_prosody_result = prosody_res
         media_ingest_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
 
-        self.omni_encoder.append_audio(pcm_s16le)
+        if self.config.runtime.execution_mode == "omni":
+            self.omni_encoder.append_audio(pcm_s16le)
         asr_t0 = time.perf_counter_ns()
         if transcript_hint is not None or not self.asr.model_loaded:
             if transcript_hint is not None:
@@ -1023,8 +1093,19 @@ class CallingAgentSession:
             await self._maybe_emit_metrics_tick()
             return decision
 
-        # Live ASR path: gate Whisper strictly on VAD-active speech + 240ms pre-roll and decode off the WS loop
-        if vad_res.is_speech:
+        # Live ASR path: gate Whisper strictly on VAD-active speech + 240ms pre-roll and decode off the WS loop.
+        # Apply acoustic echo-tail suppression during/right after bot playback so speaker bleed cannot trigger hallucinations.
+        in_echo_tail = (
+            self.agent_state == AgentSpeechState.SPEAKING
+            or (
+                self._bot_playback_ended_at_mono > 0.0
+                and (time.monotonic() - self._bot_playback_ended_at_mono) < 0.45
+            )
+        )
+        echo_gate_rms = max(0.028, self._last_bot_output_rms * 0.25) if in_echo_tail else 0.0
+        asr_speech_ok = vad_res.is_speech and (not in_echo_tail or prosody_res.rms_energy >= echo_gate_rms)
+
+        if asr_speech_ok:
             if not self._asr_speech_active:
                 self._asr_speech_active = True
                 self._asr_finalized_for_pause = False
@@ -1044,7 +1125,7 @@ class CallingAgentSession:
 
         asr_ms = (time.perf_counter_ns() - asr_t0) / 1_000_000.0
         decision: TurnArbitrationDecision | None = None
-        if vad_res.is_speech or self._partial_transcript_buf or (
+        if asr_speech_ok or self._partial_transcript_buf or (
             self._latest_visual is not None and self._latest_visual.head_nod_detected
         ):
             arb_t0 = time.perf_counter_ns()
@@ -1086,7 +1167,8 @@ class CallingAgentSession:
                         arb_ms=arb_ms,
                     )
             elif (
-                vad_res.is_speech
+                asr_speech_ok
+                and (self.agent_state != AgentSpeechState.SPEAKING or vad_res.speech_duration_ms >= 240.0)
                 and self.asr.ready_for_partial_decode()
                 and (self._asr_decode_task is None or self._asr_decode_task.done())
             ):
@@ -1201,13 +1283,17 @@ class CallingAgentSession:
                 turn_id=user_turn_id,
             )
 
-            # Reconcile Intent DAG (MERGE | SUPERSEDE | APPEND_QUEUE | NEW_INTENT)
-            reconcile_results = await self.reconciler.reconcile(
-                dag=self.dag,
-                previous_partial=self._pre_pause_partial if is_post_pause_continuation else "",
-                new_utterance=utterance,
-                timestamp_ms=ts,
-            )
+            # Reconcile Intent DAG ONLY for actionable tasks, domain entities, stacking, or pause pivots
+            actionable = is_actionable_utterance(utterance, self.dag, is_post_pause_continuation)
+            if actionable:
+                reconcile_results = await self.reconciler.reconcile(
+                    dag=self.dag,
+                    previous_partial=self._pre_pause_partial if is_post_pause_continuation else "",
+                    new_utterance=utterance,
+                    timestamp_ms=ts,
+                )
+            else:
+                reconcile_results = []
             self._reset_asr_turn_state()
 
             dag_ms = sum(r.latency_ms for r in reconcile_results)
@@ -1218,7 +1304,7 @@ class CallingAgentSession:
             # Trigger active intent diagnostic tool if applicable (gate privileged side-effect tools)
             awaiting_confirmation = False
             confirmation_prompts: list[str] = []
-            for active_node in self.dag.active_intents():
+            for active_node in (self.dag.active_intents() if actionable else []):
                 action = active_node.entities.get("action")
                 if action in {"deploy"}:
                     awaiting_confirmation = True
@@ -1334,6 +1420,7 @@ class CallingAgentSession:
                         reply_text = sanitize_for_speech(raw_reply) or raw_reply
                         coro = self._synthesize_and_stream(
                             reply_text=reply_text,
+                            display_text=raw_reply,
                             turn_t0_ns=turn_t0,
                             dag_ms=dag_ms,
                             ttft_ms=ttft_ms,
@@ -1341,6 +1428,7 @@ class CallingAgentSession:
                             is_recovery=False,
                             stream_delay_ms=stream_delay_ms,
                             awaiting_confirmation=False,
+                            auto_advance_pending=actionable,
                             opener_clip=opener_clip,
                             cancel_event=turn_cancel,
                         )
@@ -1355,6 +1443,7 @@ class CallingAgentSession:
                             is_recovery=False,
                             stream_delay_ms=stream_delay_ms,
                             awaiting_confirmation=False,
+                            auto_advance_pending=actionable,
                             opener_clip=opener_clip,
                             cancel_event=turn_cancel,
                         )
@@ -1384,6 +1473,7 @@ class CallingAgentSession:
                     reply_text = sanitize_for_speech(combined) or combined
                     coro = self._synthesize_and_stream(
                         reply_text=reply_text,
+                        display_text=combined,
                         turn_t0_ns=turn_t0,
                         dag_ms=dag_ms,
                         ttft_ms=ttft_ms,
@@ -1391,6 +1481,7 @@ class CallingAgentSession:
                         is_recovery=False,
                         stream_delay_ms=stream_delay_ms,
                         awaiting_confirmation=awaiting_confirmation,
+                        auto_advance_pending=actionable,
                         opener_clip=opener_clip,
                         cancel_event=turn_cancel,
                     )
@@ -1526,6 +1617,7 @@ class CallingAgentSession:
         opener_clip: CachedAudioClip | None = None,
         token_stream: AsyncIterator[str] | None = None,
         cancel_event: asyncio.Event | None = None,
+        display_text: str = "",
     ) -> DualHorizonState:
         self._turn_seq += 1
         turn_id = f"turn_{self._turn_seq:04d}"
@@ -1544,6 +1636,7 @@ class CallingAgentSession:
         frame_ms = self.config.runtime.frame_duration_ms
         pace_start: float | None = None
         pace_step = 0
+        raw_stream_collector: list[str] = []
 
         chunk_queue: asyncio.Queue[tuple[bytes, list[SpeculativeToken], float, bool, bool] | None] = (
             asyncio.Queue(maxsize=3)
@@ -1602,6 +1695,7 @@ class CallingAgentSession:
                         clause_max_words=self.tts.clause_max_words,
                         cancel_event=local_cancel,
                         on_first_token=_mark_first_tok,
+                        raw_collector=raw_stream_collector,
                     ):
                         if local_cancel.is_set():
                             break
@@ -1670,6 +1764,7 @@ class CallingAgentSession:
                 return
             pcm_arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
             chunk_rms = float(np.sqrt(np.mean(pcm_arr**2))) if pcm_arr.size else 0.0
+            self._last_bot_output_rms = chunk_rms
             if first_tts_ms is None:
                 first_tts_ms = chunk_ttfb_ms
                 target_state: BotLifecycleState = "GREETING" if is_greeting else "SPEAKING"
@@ -1748,6 +1843,7 @@ class CallingAgentSession:
                 pass
             self._active_producer_task = None
 
+        self._bot_playback_ended_at_mono = time.monotonic()
         if self._active_cancel_event.is_set():
             return self.store.snapshot()
 
@@ -1758,8 +1854,18 @@ class CallingAgentSession:
         if not is_greeting:
             self.bot_fsm.clear_barge_in_recovery()
 
+        raw_screen_text = (display_text or "".join(raw_stream_collector)).strip()
+        has_rich_markup = bool(raw_screen_text and ("```" in raw_screen_text or "http://" in raw_screen_text or "https://" in raw_screen_text))
+        if has_rich_markup and not is_recovery:
+            self.store.replace_last_assistant_display(turn_id, raw_screen_text)
+            state = self.store.snapshot()
+
         if self.protocol_version == "v2":
-            final_words = _tokens_to_streamed_words(state.speculative_tokens, force_spoken=True)
+            final_words = (
+                _raw_reply_to_display_words(raw_screen_text)
+                if has_rich_markup and not is_recovery
+                else _tokens_to_streamed_words(state.speculative_tokens, force_spoken=True)
+            )
             if final_words:
                 await self.bus.publish_immediate(
                     Plane.DATA,
@@ -1772,13 +1878,18 @@ class CallingAgentSession:
                     ),
                 )
 
-        # Mark primary active intent resolved and promote next queued pending intent if any
+        # Mark primary active intent resolved and promote only explicit queued secondary tasks
         promoted_next: IntentNode | None = None
         for active in self.dag.active_intents():
             if active.intent_id in self._pending_confirmations:
                 continue
             cand = self.dag.resolve_intent(active.intent_id)
-            if cand is not None and promoted_next is None:
+            if (
+                cand is not None
+                and promoted_next is None
+                and len(cand.utterance_span.split()) >= 2
+                and (bool(cand.depends_on) or bool(cand.entities))
+            ):
                 promoted_next = cand
         await self.bus.publish(Plane.DATA, "telemetry.intent_dag", self.dag.snapshot())
         await self._publish_v2_dag_snapshot()
@@ -2067,11 +2178,8 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
                                 timestamp_ms=cmd.timestamp_ms,
                             )
                     elif ctype == "video.keyframe":
-                        import io
-                        from PIL import Image
-
                         jpeg_bytes = base64.b64decode(cmd.jpeg_b64)
-                        rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
+                        rgb = await asyncio.to_thread(_decode_jpeg_to_rgb, jpeg_bytes)
                         await session.ingest_video_frame(
                             rgb,
                             timestamp_ms=cmd.frame_timestamp_ms,
@@ -2143,11 +2251,8 @@ async def websocket_call_endpoint(websocket: WebSocket, session_id: str) -> None
                     elif msg_type == "playback_ack":
                         await session.alignment.on_client_playback_ack(float(msg.get("played_ms", 0.0)))
                     elif msg_type == "video_frame":
-                        import io
-                        from PIL import Image
-
                         jpeg_bytes = base64.b64decode(msg["jpeg_b64"])
-                        rgb = np.asarray(Image.open(io.BytesIO(jpeg_bytes)).convert("RGB"), dtype=np.uint8)
+                        rgb = await asyncio.to_thread(_decode_jpeg_to_rgb, jpeg_bytes)
                         await session.ingest_video_frame(
                             rgb,
                             timestamp_ms=msg.get("timestamp_ms"),

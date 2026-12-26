@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 import time
 
 from services.agent_core.bot.persona import BotPersona, PersonaRegistry, load_persona_registry
@@ -40,23 +41,22 @@ class BotStateMachine:
     def persona(self) -> BotPersona:
         return self._persona
 
-    def set_persona(self, persona_id: str, voice_id: str | None = None) -> BotPersona:
+    def set_persona(
+        self,
+        persona_id: str,
+        voice_id: str | None = None,
+        verbosity: str | None = None,
+        interruption_sensitivity: str | None = None,
+    ) -> BotPersona:
         base = self._registry.get(persona_id)
-        if voice_id and voice_id != base.voice_id:
-            self._persona = BotPersona(
-                persona_id=base.persona_id,
-                display_name=base.display_name,
-                voice_id=voice_id,
-                verbosity=base.verbosity,
-                interruption_sensitivity=base.interruption_sensitivity,
-                greeting_text=base.greeting_text,
-                thinking_cue_text=base.thinking_cue_text,
-                silence_checkin_text=base.silence_checkin_text,
-                wrap_up_text=base.wrap_up_text,
-                system_style_directive=base.system_style_directive,
-            )
-        else:
-            self._persona = base
+        updated = base
+        if voice_id and voice_id != updated.voice_id:
+            updated = replace(updated, voice_id=voice_id)
+        if verbosity in ("concise", "balanced", "detailed"):
+            updated = replace(updated, verbosity=verbosity)
+        if interruption_sensitivity in ("low", "medium", "high"):
+            updated = replace(updated, interruption_sensitivity=interruption_sensitivity)
+        self._persona = updated
         return self._persona
 
     async def transition(
@@ -104,13 +104,18 @@ class BotStateMachine:
         dag: IntentDAGManager,
         reconcile_results: list[ReconciliationResult] | None = None,
     ) -> str:
-        """Builds dynamic behavioral directives for LLM response generation."""
+        """Builds clean conversational style directives without leaking untrusted caller text or internal IDs."""
         lines: list[str] = [f"Persona ({self._persona.display_name}): {self._persona.system_style_directive}"]
-        lines.append(f"Verbosity preference: {self._persona.verbosity}.")
+        if self._persona.verbosity == "concise":
+            lines.append("Keep spoken answers brief and direct (1 to 3 clear sentences) unless code or detail is requested.")
+        elif self._persona.verbosity == "detailed":
+            lines.append("Provide thorough explanations and include complete runnable code when asked.")
+        else:
+            lines.append(f"Verbosity preference: {self._persona.verbosity}.")
 
         if self._barge_in_recovery_active:
             lines.append(
-                f"Caller interrupted your previous response after saying '{self._last_committed_prefix}'. "
+                "Caller interrupted your previous response. "
                 "Do NOT repeat already spoken words; briefly acknowledge the pivot and respond cleanly."
             )
 
@@ -122,12 +127,12 @@ class BotStateMachine:
                     "Explicitly acknowledge both the active pivot and the queued item in one crisp breath."
                 )
             elif ReconciliationOp.SUPERSEDE in ops:
-                lines.append("Briefly confirm the correction cleanly before continuing.")
+                lines.append("Briefly confirm the updated request naturally before continuing.")
 
         pending = dag.pending_intents()
         if pending:
             lines.append(
-                f"Queued follow-up intents ({len(pending)}): {', '.join(p.utterance_span for p in pending[:2])}."
+                f"There are {len(pending)} follow-up task(s) queued to handle right after this turn."
             )
 
         return "\n".join(lines)

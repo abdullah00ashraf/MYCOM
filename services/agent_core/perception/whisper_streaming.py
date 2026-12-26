@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 from pathlib import Path
+import re
 import time
 from typing import Any
 
@@ -22,6 +23,80 @@ logger = structlog.get_logger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_WHISPER_CACHE = PROJECT_ROOT / ".cache" / "whisper"
 HAS_FASTER_WHISPER = importlib.util.find_spec("faster_whisper") is not None
+
+_HALLUCINATION_PHRASES = frozenset({
+    "thank you",
+    "thank you very much",
+    "thanks for watching",
+    "thanks",
+    "very cool",
+    "on the top",
+    "bye",
+    "bye bye",
+    "you",
+    "subtitles by",
+    "amara org",
+    "okay",
+    "ok",
+    "yeah",
+})
+
+
+def _segment_voiced_stats(samples: np.ndarray, sample_rate_hz: int = 16000) -> tuple[int, float]:
+    """Counts 20ms active windows (>= 0.010 RMS) and returns `(count, mean_active_rms)`."""
+    frame_len = max(1, int(sample_rate_hz * 0.02))
+    active_rms_vals: list[float] = []
+    for start in range(0, samples.size, frame_len):
+        win = samples[start : start + frame_len]
+        if win.size < max(80, frame_len // 2):
+            continue
+        r = float(np.sqrt(np.mean(win * win) + 1e-12))
+        if r >= 0.010:
+            active_rms_vals.append(r)
+    if not active_rms_vals:
+        return 0, 0.0
+    return len(active_rms_vals), float(np.mean(active_rms_vals))
+
+
+def _filter_whisper_segments(segments: Any, samples: np.ndarray, sample_rate_hz: int = 16000) -> str:
+    """Rejects Whisper ambient/echo hallucinations using segment confidence and speech energy."""
+    voiced_count, mean_active_rms = _segment_voiced_stats(samples, sample_rate_hz=sample_rate_hz)
+    accepted: list[str] = []
+
+    for seg in segments:
+        raw_text = str(getattr(seg, "text", "") or "").strip()
+        if not raw_text:
+            continue
+
+        no_speech = getattr(seg, "no_speech_prob", None)
+        avg_logprob = getattr(seg, "avg_logprob", None)
+        comp_ratio = getattr(seg, "compression_ratio", None)
+
+        # Apply strict acoustics + confidence checks when real faster-whisper metadata is present
+        if no_speech is not None or avg_logprob is not None:
+            if voiced_count < 2 or mean_active_rms < 0.011:
+                continue
+            if isinstance(no_speech, (int, float)) and float(no_speech) > 0.55:
+                continue
+            if isinstance(avg_logprob, (int, float)) and float(avg_logprob) < -1.05:
+                continue
+            if isinstance(comp_ratio, (int, float)) and float(comp_ratio) > 2.30:
+                continue
+
+            norm = re.sub(r"[^a-z0-9\s]", "", raw_text.lower()).strip()
+            if norm in _HALLUCINATION_PHRASES:
+                high_conf_voice = (
+                    voiced_count >= 5
+                    and mean_active_rms >= 0.024
+                    and (not isinstance(no_speech, (int, float)) or float(no_speech) < 0.25)
+                    and (not isinstance(avg_logprob, (int, float)) or float(avg_logprob) > -0.60)
+                )
+                if not high_conf_voice:
+                    continue
+
+        accepted.append(raw_text)
+
+    return " ".join(accepted).strip()
 
 
 class WhisperStreamingASR(BaseStreamingASR):
@@ -158,8 +233,10 @@ class WhisperStreamingASR(BaseStreamingASR):
                 beam_size=1,
                 vad_filter=False,
                 condition_on_previous_text=False,
+                no_speech_threshold=0.55,
+                log_prob_threshold=-1.05,
             )
-            return " ".join(seg.text.strip() for seg in segments).strip()
+            return _filter_whisper_segments(segments, samples, sample_rate_hz=self.sample_rate_hz)
 
         async with self._decode_lock:
             self._last_decode_ms = time.monotonic() * 1000.0
