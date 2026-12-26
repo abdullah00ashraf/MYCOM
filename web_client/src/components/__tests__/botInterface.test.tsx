@@ -1,6 +1,7 @@
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { BotPresenceStage } from '../BotPresenceStage';
 import { CallControlBar } from '../CallControlBar';
 import { DuplexTranscript } from '../DuplexTranscript';
 import { IntentQueuePanel } from '../IntentQueuePanel';
@@ -222,6 +223,90 @@ describe('Track 3 Calling UI Components & Replay Scenarios', () => {
     expect(screen.getByText('MYCOM Bot')).toBeInTheDocument();
   });
 
+  it('renders fenced code blocks in DuplexTranscript and retracts aborted empty user turns', () => {
+    function CodeAndRetractHarness() {
+      const { telemetry, applyServerEnvelope } = useAgentTelemetry('sess_code_test');
+      return (
+        <div>
+          <DuplexTranscript turns={telemetry.turns} />
+          <button
+            type="button"
+            data-testid="emit-ghost-and-retract"
+            onClick={() => {
+              applyServerEnvelope({
+                event_type: 'transcript.word_stream',
+                turn_id: 'user_ghost',
+                speaker: 'user',
+                words: [{ word: 'Thank', start_ms: 0, end_ms: 100, status: 'speculative' }],
+                is_final: false,
+              });
+              applyServerEnvelope({
+                event_type: 'transcript.word_stream',
+                turn_id: 'user_ghost',
+                speaker: 'user',
+                words: [],
+                is_final: true,
+              });
+              applyServerEnvelope({
+                event_type: 'transcript.word_stream',
+                turn_id: 'bot_code',
+                speaker: 'bot',
+                words: [
+                  { word: 'Here', start_ms: 0, end_ms: 100, status: 'spoken' },
+                  { word: 'is', start_ms: 100, end_ms: 200, status: 'spoken' },
+                  {
+                    word: '```python\ndef reverse_list(xs):\n    return xs[::-1]\n```',
+                    start_ms: 200,
+                    end_ms: 320,
+                    status: 'spoken',
+                  },
+                ],
+                is_final: true,
+              });
+            }}
+          >
+            Trigger
+          </button>
+        </div>
+      );
+    }
+
+    render(<CodeAndRetractHarness />);
+    fireEvent.click(screen.getByTestId('emit-ghost-and-retract'));
+    expect(screen.queryByText('Thank')).not.toBeInTheDocument();
+    expect(screen.getByTestId('code-block')).toHaveTextContent('return xs[::-1]');
+    expect(screen.getByRole('button', { name: 'Copy code snippet' })).toBeInTheDocument();
+    expect(screen.getByText('1 turn')).toBeInTheDocument();
+  });
+
+  it('humanizes raw backend reasons in BotPresenceStage and shows Telemetry empty state + Esc close', () => {
+    const onClose = vi.fn();
+    render(
+      <div>
+        <BotPresenceStage
+          botState="THINKING"
+          stateReason="thinking_pause_hold"
+          personaName="Aria (Ops)"
+          wsAudioRms={0.2}
+        />
+        <TelemetryDrawer
+          open={true}
+          onClose={onClose}
+          latestMetrics={null}
+          metricsHistory={[]}
+          eventLog={[]}
+        />
+      </div>
+    );
+
+    expect(screen.getByTestId('bot-state-badge')).toHaveTextContent('THINKING · Reasoning');
+    expect(screen.getByText('Holding floor during thinking pause')).toBeInTheDocument();
+    expect(screen.getByText(/No Protocol v2 envelopes captured yet/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('renders entity chips and superseded pointers cleanly in IntentQueuePanel', () => {
     render(
       <IntentQueuePanel
@@ -356,6 +441,7 @@ describe('Track 3 Calling UI Components & Replay Scenarios', () => {
     const dispatchedConfig = vi.fn();
     const onSendText = vi.fn();
     const onRunScenario = vi.fn();
+    const onNewSession = vi.fn();
     const voiceMap: Record<string, string> = {
       aria_ops: 'af_heart',
       dev_copilot: 'am_adam',
@@ -389,6 +475,7 @@ describe('Track 3 Calling UI Components & Replay Scenarios', () => {
         }}
         onSendTextUtterance={onSendText}
         onRunReplayScenario={onRunScenario}
+        onNewSession={onNewSession}
       />
     );
 
@@ -409,6 +496,18 @@ describe('Track 3 Calling UI Components & Replay Scenarios', () => {
       verbosity: 'concise',
       interruption_sensitivity: 'high',
     });
+
+    fireEvent.change(screen.getByLabelText('Bot Verbosity'), { target: { value: 'detailed' } });
+    expect(dispatchedConfig).toHaveBeenLastCalledWith({
+      type: 'control.bot_config_update',
+      persona_id: 'aria_ops',
+      voice_id: 'af_heart',
+      verbosity: 'detailed',
+      interruption_sensitivity: 'medium',
+    });
+
+    fireEvent.click(screen.getByLabelText('New Session'));
+    expect(onNewSession).toHaveBeenCalledTimes(1);
 
     const input = screen.getByPlaceholderText(/Send spoken\/text test turn/i);
     fireEvent.change(input, { target: { value: 'Check node beta memory' } });

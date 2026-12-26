@@ -106,6 +106,17 @@ export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetry
           const idx = prev.turns.findIndex(
             (t) => t.turn_id === envelope.turn_id && t.speaker === envelope.speaker
           );
+          // Empty final user word stream retracts an aborted speculative ASR turn
+          if (envelope.speaker === 'user' && envelope.is_final && envelope.words.length === 0) {
+            if (idx < 0) {
+              return { ...prev, eventLog: nextLog };
+            }
+            return {
+              ...prev,
+              turns: prev.turns.filter((_, i) => i !== idx),
+              eventLog: nextLog,
+            };
+          }
           const nextTurn: TranscriptTurnView = {
             turn_id: envelope.turn_id,
             speaker: envelope.speaker,
@@ -333,15 +344,21 @@ export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetry
     clearReplayTimers();
     setState((prev) => ({
       ...prev,
+      sessionId,
       botState: 'IDLE',
       stateReason: 'Ready',
+      activeTurnId: '',
+      wsAudioRms: 0,
       turns: [],
       intentDag: null,
       pendingConfirmation: null,
+      latestMetrics: null,
+      metricsHistory: [],
       lastFlush: null,
+      eventLog: [],
       connectionError: null,
     }));
-  }, [clearReplayTimers]);
+  }, [clearReplayTimers, sessionId]);
 
   const runReplayScenario = useCallback(
     (scenario: ReplayScenarioId) => {
@@ -414,5 +431,6 @@ export function useAgentTelemetry(sessionId: string, options?: UseAgentTelemetry
     runReplayScenario,
     handleReplayConfirmation,
     applyServerEnvelope,
+    resetSessionState: resetReplaySession,
   };
 }

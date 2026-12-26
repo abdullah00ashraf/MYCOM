@@ -2,8 +2,35 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer base {
+  body {
+    background-color: #07080b;
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(16, 185, 129, 0.07), transparent),
+      radial-gradient(ellipse 60% 40% at 85% 100%, rgba(34, 211, 238, 0.05), transparent);
+  }
+}
+
 @layer utilities {
   .telemetry-panel {
-    @apply rounded-xl border border-zinc-800/80 bg-[#101216]/90 backdrop-blur-md shadow-xl;
+    @apply rounded-2xl border border-white/[0.08] bg-[#0D1016]/95 backdrop-blur-md shadow-xl;
+  }
+
+  .mycom-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .mycom-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .mycom-scroll::-webkit-scrollbar-thumb {
+    background: rgba(161, 161, 170, 0.22);
+    border-radius: 9999px;
+  }
+
+  .mycom-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(161, 161, 170, 0.38);
   }
 }

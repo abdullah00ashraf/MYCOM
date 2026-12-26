@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ShieldAlert } from 'lucide-react';
 import type { ControlConfirmationRequiredEvent } from '@/contracts/protocolV2';
 
@@ -23,18 +24,18 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
     return () => window.clearInterval(id);
   }, [confirmation]);
 
-  if (!confirmation) return null;
+  if (!confirmation || typeof document === 'undefined') return null;
 
   const isExpired = secondsLeft <= 0 || confirmation.expires_at_ms <= Date.now();
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Out-of-Band Tool Approval Required"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
     >
-      <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-zinc-950 p-5 shadow-2xl">
+      <div className="w-full max-w-md rounded-2xl border border-amber-500/50 bg-[#0A0C12] p-5 shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2 text-amber-300">
             <ShieldAlert className="h-5 w-5 shrink-0" />
@@ -49,9 +50,9 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
 
         <p className="mt-3 text-sm text-zinc-200">{confirmation.human_summary}</p>
 
-        <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-900/80 p-3 font-mono text-xs text-zinc-300">
+        <div className="mt-3 rounded-xl border border-white/10 bg-zinc-900/80 p-3 font-mono text-xs text-zinc-300">
           <div className="text-zinc-500">Tool: {confirmation.tool_name}</div>
-          <pre className="mt-1 overflow-x-auto text-[11px] text-amber-200">
+          <pre className="mycom-scroll mt-1 overflow-x-auto text-[11px] text-amber-200">
             {JSON.stringify(confirmation.sanitized_args, null, 2)}
           </pre>
         </div>
@@ -60,7 +61,7 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
           <button
             type="button"
             onClick={() => onDecision(confirmation.confirmation_token, false)}
-            className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+            className="rounded-xl border border-white/10 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
           >
             Reject
           </button>
@@ -72,12 +73,13 @@ export function ToolConfirmationModal({ confirmation, onDecision }: ToolConfirma
                 onDecision(confirmation.confirmation_token, true);
               }
             }}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
+            className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
           >
             Approve Execution
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -52,7 +52,7 @@ class DuplexCaptureProcessor extends AudioWorkletProcessor {
 class DuplexPlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._capacity = 24000 * 6; // 6s circular float buffer at 24kHz
+    this._capacity = 24000 * 45; // 45s circular float buffer at 24kHz so fast clause bursts never clip
     this._ring = new Float32Array(this._capacity);
     this._readIdx = 0;
     this._writeIdx = 0;
@@ -70,6 +70,7 @@ class DuplexPlaybackProcessor extends AudioWorkletProcessor {
         // Immediate O(1) drop on HARD_BARGE_IN
         this._readIdx = this._writeIdx;
         this._available = 0;
+        this._turnId = '';
         this._playedSamplesInTurn = 0;
         this._ackAccumulator = 0;
         this._epoch = typeof msg.newEpoch === 'number' ? msg.newEpoch : this._epoch + 1;

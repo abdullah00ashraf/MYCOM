@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Activity, Radio, ShieldAlert } from 'lucide-react';
 import { BotPresenceStage } from '@/components/BotPresenceStage';
 import { CallControlBar } from '@/components/CallControlBar';
@@ -19,13 +19,21 @@ const PERSONA_NAMES: Record<string, string> = {
   concierge_warm: 'Concierge (Warm)',
 };
 
+function createFreshSessionId(): string {
+  return `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
 export default function FullDuplexAgentPage() {
-  const sessionId = useMemo(() => 'sess_live_01', []);
+  const [sessionId, setSessionId] = useState('sess_live_boot');
   const [mode, setMode] = useState<'live' | 'replay'>('live');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [personaId, setPersonaId] = useState('aria_ops');
   const [verbosity, setVerbosity] = useState<BotVerbosity>('concise');
   const [sensitivity, setSensitivity] = useState<InterruptionSensitivity>('medium');
+
+  useEffect(() => {
+    setSessionId(createFreshSessionId());
+  }, []);
 
   const enqueueRef = useRef<(pcmB64: string, epoch: number, turnId?: string) => void>(() => {});
   const flushRef = useRef<(newEpoch?: number) => void>(() => {});
@@ -41,6 +49,7 @@ export default function FullDuplexAgentPage() {
     ingestDataChannelJson,
     runReplayScenario,
     handleReplayConfirmation,
+    resetSessionState,
   } = useAgentTelemetry(sessionId, {
     onAudioChunk: (chunk) => enqueueRef.current(chunk.pcm_b64, chunk.epoch, chunk.turn_id),
     onBargeInFlush: (flush) => flushRef.current(flush.epoch),
@@ -55,6 +64,7 @@ export default function FullDuplexAgentPage() {
     stopCall,
     toggleMic,
     toggleCam,
+    ensureAudioOutput,
     enqueueAgentAudio,
     flushPlayback,
     getMicAnalyser,
@@ -106,6 +116,7 @@ export default function FullDuplexAgentPage() {
   };
 
   const handleSendTextUtterance = async (text: string, isPostPause: boolean) => {
+    await ensureAudioOutput();
     const sent = sendCommand({
       type: 'control.user_utterance',
       text,
@@ -125,6 +136,16 @@ export default function FullDuplexAgentPage() {
     sendCommand({ type: 'control.call_lifecycle', action: 'end_call' });
     await stopCall();
     disconnect();
+  };
+
+  const handleNewSession = async () => {
+    if (telemetry.connected) {
+      sendCommand({ type: 'control.call_lifecycle', action: 'end_call' });
+    }
+    await stopCall();
+    disconnect();
+    resetSessionState();
+    setSessionId(createFreshSessionId());
   };
 
   const handleToggleMic = () => {
@@ -180,15 +201,19 @@ export default function FullDuplexAgentPage() {
   };
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6 lg:px-8">
+    <main
+      className={`mx-auto flex min-h-screen flex-col gap-3.5 px-4 py-3.5 transition-[padding] duration-200 sm:px-6 lg:h-screen lg:overflow-hidden lg:pl-8 ${
+        drawerOpen ? 'max-w-full lg:pr-[29.5rem]' : 'max-w-7xl lg:pr-8'
+      }`}
+    >
       {/* Top Status Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800/80 pb-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-950/50 text-emerald-300">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] pb-3">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-emerald-500/40 bg-emerald-950/50 text-emerald-300">
             <Radio className="h-4 w-4" />
           </div>
-          <div>
-            <h1 className="text-base font-semibold tracking-tight text-zinc-100">
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-semibold tracking-tight text-zinc-100 sm:text-base">
               MYCOM · Full-Duplex Autonomous Calling Agent
             </h1>
             <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-400">
@@ -209,12 +234,12 @@ export default function FullDuplexAgentPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 font-mono text-xs">
-          <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-900 p-0.5">
+        <div className="flex shrink-0 items-center gap-2 font-mono text-xs">
+          <div className="inline-flex rounded-xl border border-white/10 bg-zinc-900/90 p-0.5">
             <button
               type="button"
               onClick={() => setMode('live')}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`whitespace-nowrap rounded-lg px-3 py-1.5 transition ${
                 mode === 'live' ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -223,7 +248,7 @@ export default function FullDuplexAgentPage() {
             <button
               type="button"
               onClick={() => setMode('replay')}
-              className={`rounded-lg px-3 py-1.5 transition ${
+              className={`whitespace-nowrap rounded-lg px-3 py-1.5 transition ${
                 mode === 'replay' ? 'bg-indigo-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -235,7 +260,12 @@ export default function FullDuplexAgentPage() {
             type="button"
             onClick={() => setDrawerOpen((v) => !v)}
             aria-expanded={drawerOpen}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-zinc-200 hover:bg-zinc-800"
+            aria-pressed={drawerOpen}
+            className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-1.5 transition ${
+              drawerOpen
+                ? 'border-amber-500/50 bg-amber-950/45 text-amber-200 shadow-[0_0_16px_rgba(245,158,11,0.18)]'
+                : 'border-white/10 bg-zinc-900/90 text-zinc-200 hover:bg-zinc-800'
+            }`}
           >
             <Activity className="h-3.5 w-3.5 text-amber-400" />
             Telemetry
@@ -244,15 +274,15 @@ export default function FullDuplexAgentPage() {
       </header>
 
       {(telemetry.connectionError || callState.mediaError) && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2 font-mono text-xs text-rose-200">
+        <div className="flex shrink-0 items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/30 px-3.5 py-2 font-mono text-xs text-rose-200">
           <ShieldAlert className="h-4 w-4 shrink-0" />
           <span>{telemetry.connectionError || callState.mediaError}</span>
         </div>
       )}
 
       {/* Main Split Stage: Presence + Transcript (Left 8 cols) & Intent Queue (Right 4 cols) */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-        <div className="space-y-5 lg:col-span-8">
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-12">
+        <div className="flex min-h-0 flex-col gap-4 lg:col-span-8">
           <BotPresenceStage
             botState={telemetry.botState}
             stateReason={telemetry.stateReason}
@@ -274,29 +304,32 @@ export default function FullDuplexAgentPage() {
           <DuplexTranscript turns={telemetry.turns} />
         </div>
 
-        <div className="lg:col-span-4">
+        <div className="flex min-h-0 flex-col lg:col-span-4">
           <IntentQueuePanel dag={telemetry.intentDag} />
         </div>
       </div>
 
-      <CallControlBar
-        mode={mode}
-        inCall={callState.inCall || telemetry.connected}
-        micEnabled={callState.micEnabled}
-        camEnabled={callState.camEnabled}
-        inputLevel={callState.inputLevel}
-        personaId={personaId}
-        verbosity={verbosity}
-        sensitivity={sensitivity}
-        onStartCall={() => void handleStartLiveCall()}
-        onEndCall={() => void handleEndLiveCall()}
-        onToggleMic={handleToggleMic}
-        onToggleCam={toggleCam}
-        onManualBargeIn={handleManualBargeIn}
-        onUpdateBotConfig={handleBotConfigUpdate}
-        onSendTextUtterance={(text, isPostPause) => void handleSendTextUtterance(text, isPostPause)}
-        onRunReplayScenario={runReplayScenario}
-      />
+      <div className="sticky bottom-2 z-20 shrink-0 lg:static">
+        <CallControlBar
+          mode={mode}
+          inCall={callState.inCall || telemetry.connected}
+          micEnabled={callState.micEnabled}
+          camEnabled={callState.camEnabled}
+          inputLevel={callState.inputLevel}
+          personaId={personaId}
+          verbosity={verbosity}
+          sensitivity={sensitivity}
+          onStartCall={() => void handleStartLiveCall()}
+          onEndCall={() => void handleEndLiveCall()}
+          onToggleMic={handleToggleMic}
+          onToggleCam={toggleCam}
+          onManualBargeIn={handleManualBargeIn}
+          onUpdateBotConfig={handleBotConfigUpdate}
+          onSendTextUtterance={(text, isPostPause) => void handleSendTextUtterance(text, isPostPause)}
+          onRunReplayScenario={runReplayScenario}
+          onNewSession={() => void handleNewSession()}
+        />
+      </div>
 
       <TelemetryDrawer
         open={drawerOpen}

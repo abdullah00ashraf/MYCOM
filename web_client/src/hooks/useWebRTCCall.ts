@@ -83,6 +83,42 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     node.port.postMessage({ type: 'flush', newEpoch });
   }, []);
 
+  const ensureAudioOutput = useCallback(async (): Promise<boolean> => {
+    if (playbackNodeRef.current && playbackCtxRef.current) {
+      if (playbackCtxRef.current.state === 'suspended') {
+        await playbackCtxRef.current.resume();
+      }
+      return true;
+    }
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const playCtx = new AudioCtx({ sampleRate: 24000 });
+      playbackCtxRef.current = playCtx;
+      await playCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
+      if (playCtx.state === 'suspended') {
+        await playCtx.resume();
+      }
+      const playNode = new AudioWorkletNode(playCtx, 'duplex-playback-processor');
+      const botAnalyser = playCtx.createAnalyser();
+      botAnalyser.fftSize = 256;
+      botAnalyserRef.current = botAnalyser;
+      playNode.port.onmessage = (ev) => {
+        const msg = ev.data as { type: string; playedMs?: number; turnId?: string };
+        if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
+          optionsRef.current.onPlaybackAck?.(msg.playedMs, msg.turnId);
+        }
+      };
+      playNode.connect(botAnalyser);
+      botAnalyser.connect(playCtx.destination);
+      playbackNodeRef.current = playNode;
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const stopMedia = useCallback(async () => {
     if (videoTimerRef.current !== null) {
       window.clearInterval(videoTimerRef.current);
@@ -196,25 +232,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         source.connect(capNode);
 
         // 24kHz Outbound Playback Context -> AudioWorkletNode -> AnalyserNode (60 FPS orb RMS) -> Speaker
-        const playCtx = new AudioCtx({ sampleRate: 24000 });
-        playbackCtxRef.current = playCtx;
-        await playCtx.audioWorklet.addModule('/audio-duplex-worklet.js');
-        if (playCtx.state === 'suspended') {
-          await playCtx.resume();
-        }
-        const playNode = new AudioWorkletNode(playCtx, 'duplex-playback-processor');
-        const botAnalyser = playCtx.createAnalyser();
-        botAnalyser.fftSize = 256;
-        botAnalyserRef.current = botAnalyser;
-        playNode.port.onmessage = (ev) => {
-          const msg = ev.data as { type: string; playedMs?: number; turnId?: string };
-          if (msg?.type === 'playback_ack' && typeof msg.playedMs === 'number') {
-            optionsRef.current.onPlaybackAck?.(msg.playedMs, msg.turnId);
-          }
-        };
-        playNode.connect(botAnalyser);
-        botAnalyser.connect(playCtx.destination);
-        playbackNodeRef.current = playNode;
+        await ensureAudioOutput();
 
         // Adaptive 1-2 FPS video keyframe sampler over canvas
         if (withVideo && optionsRef.current.onVideoFrame) {
@@ -254,7 +272,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
         return false;
       }
     },
-    []
+    [ensureAudioOutput]
   );
 
   const toggleMic = useCallback(() => {
@@ -295,6 +313,7 @@ export function useWebRTCCall(options: WebRTCCallOptions) {
     stopCall: stopMedia,
     toggleMic,
     toggleCam,
+    ensureAudioOutput,
     enqueueAgentAudio,
     flushPlayback,
     getMicAnalyser,
